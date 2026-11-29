@@ -179,7 +179,7 @@ export default function NavigationRail({
           />
         </button>
 
-        {isWebClient && typeof onLogout === 'function' && (
+        {typeof onLogout === 'function' && (
           <button
             type="button"
             onClick={onLogout}

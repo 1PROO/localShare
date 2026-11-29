@@ -30,8 +30,10 @@ import {
   LogOut,
   AlertTriangle,
   Network,
-  Star
+  Star,
+  Code2
 } from 'lucide-react';
+import { TwinSyncLogo } from './TwinSyncLogo';
 import {
   UserAvatar,
   DeviceTypeBadge,
@@ -118,7 +120,13 @@ export default function SettingsView({
   const api = window.twinsync || window.workmesh;
   const isWebClient =
     typeof isWebClientProp === 'boolean' ? isWebClientProp : Boolean(api?.isWebClient);
-  const canEditProfile = !isWebClient && typeof api?.updateProfile === 'function';
+  const isHostAccount = !isWebClient && identity?.is_host_account !== false;
+  const isMobileOnDesktop =
+    !isWebClient && !isHostAccount && identity?.device_type === 'mobile';
+  const canEditProfile =
+    !isWebClient &&
+    (isHostAccount || isMobileOnDesktop) &&
+    typeof api?.updateProfile === 'function';
 
   // Profile state
   const [displayName, setDisplayName] = useState(identity?.display_name || '');
@@ -685,9 +693,19 @@ export default function SettingsView({
                 onSubmit={handleSaveProfile}
                 className="min-w-0 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm space-y-4"
               >
-                <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                  <User className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
-                  <span>{t('settingsProfileSection')}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                    <User className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
+                    <span>{t('settingsProfileSection')}</span>
+                  </div>
+                  {!isWebClient && !isHostAccount && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                        {t('desktopRoamingBadge', 'Roaming Session')}
+                      </span>
+                      <DeviceTypeBadge deviceType={identity?.device_type} t={t} />
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-4 min-w-0">
@@ -740,7 +758,15 @@ export default function SettingsView({
                   />
                 </div>
 
-                <div className="flex justify-end">
+                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleWebLogout}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-200/80 dark:border-rose-500/30 text-xs font-semibold transition"
+                  >
+                    <LogOut className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>{`${t('webSwitchAccount')} / ${t('webLogout')}`}</span>
+                  </button>
                   <button
                     type="submit"
                     disabled={savingProfile}
@@ -758,9 +784,18 @@ export default function SettingsView({
                       <User className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
                       <span>{t('settingsProfileSection')}</span>
                     </div>
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      {t('webZeroFootprint')}
-                    </span>
+                    {!isWebClient && !isHostAccount ? (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                          {t('desktopRoamingBadge', 'Roaming Session')}
+                        </span>
+                        <DeviceTypeBadge deviceType={identity?.device_type} t={t} />
+                      </div>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        {t('webZeroFootprint')}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-4 min-w-0">
@@ -783,11 +818,17 @@ export default function SettingsView({
                       )}
                     </div>
                   </div>
+
+                  {!isWebClient && (
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {t('desktopRemoteProfileNote')}
+                    </div>
+                  )}
                 </div>
 
                 <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                   <span className="text-xs text-slate-500 dark:text-slate-400">
-                    {t('webPortalSubtitle')}
+                    {!isWebClient ? t('desktopRoamingDesc') : t('webPortalSubtitle')}
                   </span>
                   <button
                     type="button"
@@ -959,8 +1000,8 @@ export default function SettingsView({
             </section>
           )}
 
-          {/* 2. Account PIN for Mobile & Web Portal (Electron Only) */}
-          {!isWebClient && (
+          {/* 2. Account PIN for Mobile & Web Portal (Electron Only - Host or Mobile Account) */}
+          {!isWebClient && (isHostAccount || isMobileOnDesktop) && (
           <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
@@ -1061,8 +1102,8 @@ export default function SettingsView({
           </section>
           )}
 
-          {/* 3. Security & Offline Recovery (Electron Only) */}
-          {!isWebClient && (
+          {/* 3. Security & Offline Recovery (Electron Host Account Only) */}
+          {!isWebClient && isHostAccount && (
           <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm space-y-5">
             <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
               <Shield className="w-4 h-4 text-emerald-500" strokeWidth={1.5} />
@@ -1782,6 +1823,29 @@ export default function SettingsView({
             )}
           </section>
           )}
+
+          {/* 6. About & Developer Credit (Visible in Both Desktop & Web Mode) */}
+          <section className="rounded-2xl bg-gradient-to-br from-white via-indigo-50/40 to-emerald-50/40 dark:from-slate-900 dark:via-slate-900 dark:to-indigo-950/30 border border-slate-200/90 dark:border-slate-800 p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <TwinSyncLogo size={42} className="shrink-0 drop-shadow-sm" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                  {t('aboutSectionTitle', 'About & Developer')}
+                </div>
+                <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                  {t('appName', 'TwinSync Pro')}
+                </div>
+                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {t('appTagline')}
+                </div>
+              </div>
+            </div>
+
+            <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200/80 dark:border-indigo-500/30 text-indigo-800 dark:text-indigo-200 text-xs font-bold shadow-xs shrink-0">
+              <Code2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" strokeWidth={1.75} />
+              <span>{t('developedByValue', 'Developed by Mr. Ayman Akram')}</span>
+            </div>
+          </section>
         </div>
       </div>
     </div>

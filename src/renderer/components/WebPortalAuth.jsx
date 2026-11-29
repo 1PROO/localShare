@@ -22,7 +22,8 @@ import {
   LogIn,
   AlertTriangle,
   HelpCircle,
-  Link2
+  Link2,
+  Code2
 } from 'lucide-react';
 import { TwinSyncLogo } from './TwinSyncLogo';
 import {
@@ -55,6 +56,7 @@ export default function WebPortalAuth({
   t,
   lang,
   theme,
+  isDesktopApp = false,
   sessionExpired = false,
   installerInfo = null,
   onToggleTheme,
@@ -111,20 +113,23 @@ export default function WebPortalAuth({
   const [tokenError, setTokenError] = useState('');
 
   const loadAccounts = useCallback(async () => {
-    if (!api?.webGetAccounts) {
+    const getAccountsFn = isDesktopApp
+      ? api?.desktopGetAccounts
+      : api?.webGetAccounts;
+    if (!getAccountsFn) {
       setLoadingAccounts(false);
       return;
     }
     setLoadingAccounts(true);
     try {
-      const data = await api.webGetAccounts();
+      const data = await getAccountsFn();
       setAccounts(Array.isArray(data?.accounts) ? data.accounts : []);
     } catch {
       setAccounts([]);
     } finally {
       setLoadingAccounts(false);
     }
-  }, [api]);
+  }, [api, isDesktopApp]);
 
   useEffect(() => {
     loadAccounts();
@@ -155,7 +160,8 @@ export default function WebPortalAuth({
 
   const handleLoginSubmit = async (e) => {
     e.preventDefault();
-    if (!selectedAccount || !api?.webLogin) return;
+    const loginFn = isDesktopApp ? api?.desktopLogin : api?.webLogin;
+    if (!selectedAccount || !loginFn) return;
     const pin = loginPin.trim();
     if (!/^\d{4,6}$/.test(pin)) {
       setLoginError(t('settingsPinInvalidFormat', 'PIN must be 4 to 6 numeric digits'));
@@ -164,7 +170,7 @@ export default function WebPortalAuth({
     setLoginError('');
     setLoggingIn(true);
     try {
-      const res = await api.webLogin(selectedAccount.uuid, pin);
+      const res = await loginFn(selectedAccount.uuid, pin);
       if (!res?.ok) {
         if (res?.code === 'PIN_NOT_SET') {
           setLoginError(
@@ -186,13 +192,34 @@ export default function WebPortalAuth({
     }
   };
 
+  const handleDirectHostLogin = async () => {
+    if (!isDesktopApp || !selectedAccount || !api?.desktopLogin) return;
+    setLoginError('');
+    setLoggingIn(true);
+    try {
+      const res = await api.desktopLogin(selectedAccount.uuid, '');
+      if (!res?.ok) {
+        setLoginError(res?.error || t('error'));
+        return;
+      }
+      onAuthenticated?.(res);
+    } catch (err) {
+      setLoginError(err?.message || t('error'));
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
   const handleOpenForgotPin = async () => {
-    if (!selectedAccount || selectedAccount.device_type !== 'mobile' || !api?.webGetRecoveryInfo) {
+    const getRecoveryFn = isDesktopApp
+      ? api?.desktopGetRecoveryInfo
+      : api?.webGetRecoveryInfo;
+    if (!selectedAccount || selectedAccount.device_type !== 'mobile' || !getRecoveryFn) {
       return;
     }
     setLoginError('');
     try {
-      const info = await api.webGetRecoveryInfo(selectedAccount.uuid);
+      const info = await getRecoveryFn(selectedAccount.uuid);
       if (!info?.ok) {
         setLoginError(info?.error || t('error'));
         return;
@@ -210,7 +237,10 @@ export default function WebPortalAuth({
 
   const handleRecoverPinSubmit = async (e) => {
     e.preventDefault();
-    if (!selectedAccount || !api?.webRecoverPin) return;
+    const recoverPinFn = isDesktopApp
+      ? api?.desktopRecoverPin
+      : api?.webRecoverPin;
+    if (!selectedAccount || !recoverPinFn) return;
     const answerOrCode = recoveryAnswerOrCode.trim();
     const newPin = recNewPin.trim();
     const confirmPin = recConfirmPin.trim();
@@ -231,7 +261,7 @@ export default function WebPortalAuth({
     setRecoveryError('');
     setRecovering(true);
     try {
-      const res = await api.webRecoverPin({
+      const res = await recoverPinFn({
         uuid: selectedAccount.uuid,
         method: recoveryMethod,
         answerOrCode:
@@ -266,7 +296,8 @@ export default function WebPortalAuth({
 
   const handleRegisterSubmit = async (e) => {
     e.preventDefault();
-    if (!api?.webRegister) return;
+    const registerFn = isDesktopApp ? api?.desktopRegister : api?.webRegister;
+    if (!registerFn) return;
     const name = regName.trim();
     const pin = regPin.trim();
     const confirm = regConfirmPin.trim();
@@ -298,7 +329,7 @@ export default function WebPortalAuth({
     setRegError('');
     setRegistering(true);
     try {
-      const res = await api.webRegister(
+      const res = await registerFn(
         {
           name,
           avatar: regAvatar,
@@ -331,10 +362,23 @@ export default function WebPortalAuth({
     }
   };
 
-  const handleEnterAfterRegister = () => {
+  const handleEnterAfterRegister = async () => {
     if (!recoveryModalData) return;
     const data = recoveryModalData;
     setRecoveryModalData(null);
+    if (isDesktopApp) {
+      try {
+        const activated = await api?.desktopActivateRegistered?.(data.uuid);
+        if (activated && activated.ok === false) {
+          onToast?.(activated.error || t('error'), 'error');
+          return;
+        }
+        onAuthenticated?.(activated || data);
+      } catch (err) {
+        onToast?.(err?.message || t('error'), 'error');
+      }
+      return;
+    }
     api?.webActivateSession?.(data);
     onAuthenticated?.(data);
   };
@@ -369,26 +413,32 @@ export default function WebPortalAuth({
               <h1 className="text-base font-bold text-slate-900 dark:text-white truncate">
                 {t('appName', 'TwinSync Pro')}
               </h1>
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-500/30">
-                <Shield className="w-3 h-3" strokeWidth={1.75} />
-                <span>{t('webZeroFootprint', 'Zero Footprint • RAM Only')}</span>
-              </span>
+              {!isDesktopApp && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-500/30">
+                  <Shield className="w-3 h-3" strokeWidth={1.75} />
+                  <span>{t('webZeroFootprint', 'Zero Footprint • RAM Only')}</span>
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {t('webPortalSubtitle', 'Unified LAN Portal for Real-Time Chat & Vault Files')}
+              {isDesktopApp
+                ? t('desktopAuthSubtitle', 'Sign in or switch accounts on this desktop app')
+                : t('webPortalSubtitle', 'Unified LAN Portal for Real-Time Chat & Vault Files')}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => api?.switchToMobileUi?.()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700 transition"
-          >
-            <Smartphone className="w-3.5 h-3.5 text-indigo-500" strokeWidth={1.75} />
-            <span>{t('webSwitchToMobile', 'Mobile UI')}</span>
-          </button>
+          {!isDesktopApp && (
+            <button
+              type="button"
+              onClick={() => api?.switchToMobileUi?.()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-slate-700 transition"
+            >
+              <Smartphone className="w-3.5 h-3.5 text-indigo-500" strokeWidth={1.75} />
+              <span>{t('webSwitchToMobile', 'Mobile UI')}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -431,7 +481,7 @@ export default function WebPortalAuth({
         )}
 
         {/* Prominent Offline LAN Windows Installer Banner */}
-        {installerInfo?.available && (
+        {!isDesktopApp && installerInfo?.available && (
           <div className="wm-animate-in rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white p-4 sm:p-5 shadow-lg shadow-emerald-600/15 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3.5 min-w-0">
               <div className="w-11 h-11 rounded-xl bg-white/15 backdrop-blur-sm flex items-center justify-center shrink-0">
@@ -575,11 +625,16 @@ export default function WebPortalAuth({
                                 />
                               </div>
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
                                     {name}
                                   </span>
                                   <DeviceTypeBadge deviceType={acc.device_type} t={t} />
+                                  {isDesktopApp && acc.is_host && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/30">
+                                      {t('desktopThisPcBadge', 'This PC')}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2 mt-0.5">
                                   <span>
@@ -764,11 +819,16 @@ export default function WebPortalAuth({
                           size="md"
                         />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
                               {selectedAccount.display_name || selectedAccount.name}
                             </span>
                             <DeviceTypeBadge deviceType={selectedAccount.device_type} t={t} />
+                            {isDesktopApp && selectedAccount.is_host && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/30">
+                                {t('desktopThisPcBadge', 'This PC')}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
                             {selectedAccount.device_type === 'mobile'
@@ -778,7 +838,31 @@ export default function WebPortalAuth({
                         </div>
                       </div>
 
-                      {selectedAccount.device_type !== 'mobile' && !selectedAccount.has_pin ? (
+                      {isDesktopApp && selectedAccount.is_host && !selectedAccount.has_pin ? (
+                        <div className="space-y-4">
+                          <div className="rounded-xl bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200/80 dark:border-indigo-500/30 p-3.5 text-xs text-indigo-900 dark:text-indigo-200 leading-relaxed">
+                            {t('desktopThisPcBadge', 'This PC')} — {t('settingsPinNotSet', 'Not Set')}
+                          </div>
+                          {loginError && (
+                            <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                              {loginError}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleDirectHostLogin}
+                            disabled={loggingIn}
+                            className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition disabled:opacity-60 flex items-center justify-center gap-2"
+                          >
+                            <LogIn className="w-4 h-4" strokeWidth={1.75} />
+                            <span>
+                              {loggingIn
+                                ? t('loading')
+                                : t('desktopSignInThisPc', 'Sign In to This PC')}
+                            </span>
+                          </button>
+                        </div>
+                      ) : selectedAccount.device_type !== 'mobile' && !selectedAccount.has_pin ? (
                         <div className="rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-500/30 p-3.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
                           {t(
                             'webPcNoPinNote',
@@ -1044,37 +1128,47 @@ export default function WebPortalAuth({
         </section>
 
         {/* Collapsible Quick Link Token Fallback */}
-        <details
-          open={Boolean(sessionExpired)}
-          className="rounded-2xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-4 py-3 text-xs"
-        >
-          <summary className="cursor-pointer font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-2 select-none">
-            <Link2 className="w-3.5 h-3.5 text-indigo-500" strokeWidth={1.75} />
-            <span>{t('webQuickLinkSummary', 'Have a PC Quick Link token?')}</span>
-          </summary>
-          <form onSubmit={handleQuickTokenConnect} className="mt-3 flex flex-col sm:flex-row gap-2">
-            <input
-              type="text"
-              value={quickToken}
-              onChange={(e) => setQuickToken(e.target.value)}
-              placeholder="token=... / http://..."
-              dir="ltr"
-              className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-            />
-            <button
-              type="submit"
-              disabled={connectingToken}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition disabled:opacity-60 shrink-0"
-            >
-              {connectingToken
-                ? t('loading')
-                : t('webQuickLinkConnect', 'Connect')}
-            </button>
-          </form>
-          {tokenError && (
-            <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">{tokenError}</p>
-          )}
-        </details>
+        {!isDesktopApp && (
+          <details
+            open={Boolean(sessionExpired)}
+            className="rounded-2xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 px-4 py-3 text-xs"
+          >
+            <summary className="cursor-pointer font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-2 select-none">
+              <Link2 className="w-3.5 h-3.5 text-indigo-500" strokeWidth={1.75} />
+              <span>{t('webQuickLinkSummary', 'Have a PC Quick Link token?')}</span>
+            </summary>
+            <form onSubmit={handleQuickTokenConnect} className="mt-3 flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={quickToken}
+                onChange={(e) => setQuickToken(e.target.value)}
+                placeholder="token=... / http://..."
+                dir="ltr"
+                className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              />
+              <button
+                type="submit"
+                disabled={connectingToken}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition disabled:opacity-60 shrink-0"
+              >
+                {connectingToken
+                  ? t('loading')
+                  : t('webQuickLinkConnect', 'Connect')}
+              </button>
+            </form>
+            {tokenError && (
+              <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">{tokenError}</p>
+            )}
+          </details>
+        )}
+
+        {/* Developer Credit Footer */}
+        <footer className="pt-2 pb-4 flex justify-center">
+          <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white/85 dark:bg-slate-900/85 border border-slate-200/80 dark:border-slate-800 shadow-xs text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <Code2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" strokeWidth={1.75} />
+            <span>{t('developedByValue', 'Developed by Mr. Ayman Akram')}</span>
+          </div>
+        </footer>
       </main>
 
       {/* MODAL: One-Time 6-Char Recovery Code Confirmation */}

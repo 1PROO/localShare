@@ -5,7 +5,16 @@ const path = require('path');
 const os = require('os');
 const { execFile } = require('child_process');
 
-const { TwinSyncDatabase } = require('./database');
+const {
+  TwinSyncDatabase,
+  verifyPin,
+  hashPin,
+  generateRecoveryCode,
+  hashRecoveryCode,
+  verifyRecoveryCode,
+  hashSecurityAnswerSha256,
+  verifySecurityAnswerFlexible
+} = require('./database');
 const { MeshNetwork } = require('./meshNetwork');
 const {
   SandboxManager,
@@ -75,19 +84,25 @@ function ensureVaultPaths(vaultPaths) {
   }
 }
 
-function sanitizeIdentityForDesktop(identity) {
+function sanitizeIdentityForDesktop(identity, opts = {}) {
   if (!identity) return null;
+  const isHostAccount = opts.isHostAccount !== undefined ? Boolean(opts.isHostAccount) : true;
+  const hostUuid = opts.hostUuid || identity.uuid;
+  const displayName = identity.display_name || identity.name || '';
+  const avatar = identity.avatar_data ?? identity.avatar ?? null;
   return {
     uuid: identity.uuid,
-    display_name: identity.display_name || '',
-    name: identity.display_name || '',
-    avatar_data: identity.avatar_data || null,
-    avatar: identity.avatar_data || null,
-    device_type: 'desktop',
+    display_name: displayName,
+    name: identity.name || displayName,
+    avatar_data: avatar,
+    avatar,
+    device_type: identity.device_type || 'desktop',
+    is_host_account: isHostAccount,
+    host_uuid: hostUuid,
     has_pin: Boolean(identity.pin_hash),
-    onboarded: Boolean(identity.onboarded),
-    onboarding_done: Boolean(identity.onboarded),
-    master_recovery_key: identity.master_recovery_key || '',
+    onboarded: isHostAccount ? Boolean(identity.onboarded) : true,
+    onboarding_done: isHostAccount ? Boolean(identity.onboarded) : true,
+    master_recovery_key: isHostAccount ? (identity.master_recovery_key || '') : '',
     security_question: identity.security_question || '',
     created_at: identity.created_at,
     updated_at: identity.updated_at
@@ -167,6 +182,113 @@ if (process.versions && process.versions.electron) {
     let mobileServer = null;
     let vaultPaths = null;
     const unlockedSet = new Set();
+    let activeDesktopAccountUuid = null;
+    let desktopAuthLoggedOut = false;
+    let pendingDesktopRegisteredUuid = null;
+
+    const getActiveActorUuid = () => {
+      if (!db || desktopAuthLoggedOut) return '';
+      const hostId = db.getIdentity();
+      if (!hostId) return '';
+      if (activeDesktopAccountUuid && activeDesktopAccountUuid !== hostId.uuid) {
+        const peer = db.getPeer(activeDesktopAccountUuid);
+        if (peer) return peer.uuid;
+      }
+      return hostId.uuid;
+    };
+
+    const getActiveActorRecord = () => {
+      const hostId = db.ensureIdentity();
+      if (activeDesktopAccountUuid && activeDesktopAccountUuid !== hostId.uuid) {
+        const peer = db.getPeer(activeDesktopAccountUuid);
+        if (peer) {
+          return { record: peer, isHostAccount: false, hostUuid: hostId.uuid };
+        }
+      }
+      return { record: hostId, isHostAccount: true, hostUuid: hostId.uuid };
+    };
+
+    const buildPeersForDesktopActor = (actorUuid) => {
+      if (!db || !actorUuid) return [];
+      const hostId = db.getIdentity();
+      const rawPeers = db.getPeers({ includeSelf: true }) || [];
+      const peers = [];
+      let hostIncluded = false;
+      for (const p of rawPeers) {
+        if (p.uuid === actorUuid) continue;
+        if (!(p.display_name || p.name)) continue;
+        if (hostId && p.uuid === hostId.uuid) hostIncluded = true;
+        const isHost = Boolean(hostId && p.uuid === hostId.uuid);
+        const isLive = isHost || (
+          meshNetwork && typeof meshNetwork._isPeerLiveOnline === 'function'
+            ? meshNetwork._isPeerLiveOnline(p.uuid)
+            : Boolean(meshNetwork?.peerSockets?.has(p.uuid))
+        );
+        peers.push({
+          ...p,
+          status: isLive ? 'online' : (p.status || 'offline'),
+          last_seen: isLive ? Date.now() : (p.last_seen || 0)
+        });
+      }
+      if (hostId && actorUuid !== hostId.uuid && !hostIncluded) {
+        peers.unshift({
+          ...hostId,
+          device_type: 'desktop',
+          status: 'online',
+          last_seen: Date.now()
+        });
+      }
+      return sanitizePeersForDesktop(peers);
+    };
+
+    const buildDesktopBootstrapPayload = () => {
+      const hostId = db.ensureIdentity();
+      const { record, isHostAccount } = getActiveActorRecord();
+      return {
+        ok: true,
+        desktopAuth: {
+          loggedOut: Boolean(desktopAuthLoggedOut),
+          isHostAccount,
+          hostUuid: hostId.uuid,
+          activeAccountUuid: desktopAuthLoggedOut ? null : record.uuid
+        },
+        identity: desktopAuthLoggedOut
+          ? null
+          : sanitizeIdentityForDesktop(record, { isHostAccount, hostUuid: hostId.uuid }),
+        masterRecoveryKey: desktopAuthLoggedOut
+          ? ''
+          : (isHostAccount ? (hostId.master_recovery_key || '') : ''),
+        peers: desktopAuthLoggedOut ? [] : buildPeersForDesktopActor(record.uuid),
+        conversations: desktopAuthLoggedOut ? [] : db.getConversations(record.uuid),
+        settings: db.getAllSettings(),
+        presenceMap: desktopAuthLoggedOut ? {} : meshNetwork.getAllFilePresence(),
+        openSessions: desktopAuthLoggedOut ? [] : sandboxManager.getOpenSessions(),
+        status: meshNetwork.getStatus()
+      };
+    };
+
+    const switchDesktopAccount = async (targetUuid) => {
+      const hostId = db.ensureIdentity();
+      const previousUuid = desktopAuthLoggedOut ? null : activeDesktopAccountUuid;
+      unlockedSet.clear();
+      if (sandboxManager) {
+        await sandboxManager.cleanupAll();
+      }
+      if (previousUuid && previousUuid !== hostId.uuid && previousUuid !== targetUuid) {
+        meshNetwork.unregisterHostedPeer(previousUuid);
+      }
+      activeDesktopAccountUuid = targetUuid;
+      desktopAuthLoggedOut = false;
+      pendingDesktopRegisteredUuid = null;
+      db.setSetting('desktop_active_account_uuid', targetUuid);
+      db.setSetting('desktop_logged_out', false);
+      if (targetUuid !== hostId.uuid && targetUuid !== previousUuid) {
+        meshNetwork.registerHostedPeer(targetUuid);
+      }
+      sendToRenderer('peers:changed', buildPeersForDesktopActor(targetUuid));
+      sendToRenderer('conversations:changed', {});
+      return buildDesktopBootstrapPayload();
+    };
 
     const showAndFocusMainWindow = () => {
       if (!mainWindow) return;
@@ -264,12 +386,15 @@ if (process.versions && process.versions.electron) {
         process.platform === 'win32' ? 'icon.ico' : 'icon.png'
       );
 
+      Menu.setApplicationMenu(null);
+
       mainWindow = new BrowserWindow({
         width: 1280,
         height: 820,
         minWidth: 940,
         minHeight: 620,
         show: !startHidden,
+        autoHideMenuBar: true,
         icon: iconPath,
         title: 'TwinSync Pro',
         webPreferences: {
@@ -279,6 +404,9 @@ if (process.versions && process.versions.electron) {
           sandbox: false
         }
       });
+
+      mainWindow.setMenuBarVisibility(false);
+      mainWindow.removeMenu();
 
       if (process.env.TWINSYNC_DEV === '1' || process.env.WORKMESH_DEV === '1') {
         mainWindow.loadURL('http://localhost:5173');
@@ -295,10 +423,10 @@ if (process.versions && process.versions.electron) {
     };
 
     const notifyIncomingMessage = (msg) => {
-      if (!msg || !db) return;
-      const identity = db.getIdentity();
-      if (!identity || msg.sender_uuid === identity.uuid) return;
-      if (!msg.conversation_id || !db.isConversationMember(msg.conversation_id, identity.uuid)) return;
+      if (!msg || !db || desktopAuthLoggedOut) return;
+      const actorUuid = getActiveActorUuid();
+      if (!actorUuid || msg.sender_uuid === actorUuid) return;
+      if (!msg.conversation_id || !db.isConversationMember(msg.conversation_id, actorUuid)) return;
 
       const soundMuted = Boolean(db.getSetting('sound_muted', false));
       if (!soundMuted) {
@@ -347,25 +475,11 @@ if (process.versions && process.versions.electron) {
     };
 
     const registerIpcHandlers = () => {
-      const getMyUuid = () => db.getIdentity()?.uuid || '';
+      const getMyUuid = () => getActiveActorUuid();
 
       // Identity, Settings, Audit & Peers
       ipcMain.handle('app:getBootstrap', wrapIpcHandler(() => {
-        const identity = db.ensureIdentity();
-        const peers = db.getPeers();
-        const conversations = db.getConversations(identity.uuid);
-        const settings = db.getAllSettings();
-        return {
-          ok: true,
-          identity: sanitizeIdentityForDesktop(identity),
-          masterRecoveryKey: identity.master_recovery_key || '',
-          peers: sanitizePeersForDesktop(peers),
-          conversations,
-          settings,
-          presenceMap: meshNetwork.getAllFilePresence(),
-          openSessions: sandboxManager.getOpenSessions(),
-          status: meshNetwork.getStatus()
-        };
+        return buildDesktopBootstrapPayload();
       }));
 
       ipcMain.handle('app:completeOnboarding', wrapIpcHandler((payload) => {
@@ -373,34 +487,111 @@ if (process.versions && process.versions.electron) {
         meshNetwork.broadcastProfileUpdate();
         return {
           ok: true,
-          identity: sanitizeIdentityForDesktop(updated)
+          identity: sanitizeIdentityForDesktop(updated, { isHostAccount: true, hostUuid: updated.uuid })
         };
       }));
 
       ipcMain.handle('app:updateProfile', wrapIpcHandler((payload) => {
-        const updated = db.updateProfile(payload || {});
-        meshNetwork.broadcastProfileUpdate();
+        if (desktopAuthLoggedOut) {
+          return { ok: false, code: 'UNAUTHORIZED', error: 'Not signed in' };
+        }
+        const { record, isHostAccount, hostUuid } = getActiveActorRecord();
+        if (isHostAccount) {
+          const updated = db.updateProfile(payload || {});
+          meshNetwork.broadcastProfileUpdate();
+          return {
+            ok: true,
+            identity: sanitizeIdentityForDesktop(updated, { isHostAccount: true, hostUuid })
+          };
+        }
+        if (record.device_type === 'mobile') {
+          const cleanName = payload?.displayName ?? payload?.display_name ?? payload?.name;
+          const nextDisplayName =
+            cleanName !== undefined
+              ? String(cleanName).trim()
+              : (record.display_name || record.name || '');
+          const hasAvatar =
+            payload?.avatarData !== undefined ||
+            payload?.avatar_data !== undefined ||
+            payload?.avatar !== undefined;
+          const nextAvatar = hasAvatar
+            ? (payload?.avatarData ?? payload?.avatar_data ?? payload?.avatar ?? null)
+            : (record.avatar_data ?? record.avatar ?? null);
+          const updated = db.upsertPeer({
+            uuid: record.uuid,
+            display_name: nextDisplayName,
+            name: nextDisplayName,
+            avatar_data: nextAvatar,
+            avatar: nextAvatar,
+            updated_at: Math.max(Date.now(), (record.updated_at || 0) + 1)
+          });
+          if (typeof meshNetwork.broadcastPeerSync === 'function') {
+            meshNetwork.broadcastPeerSync(updated);
+          }
+          broadcastUiEvent('peers:changed');
+          return {
+            ok: true,
+            identity: sanitizeIdentityForDesktop(updated, { isHostAccount: false, hostUuid })
+          };
+        }
         return {
-          ok: true,
-          identity: sanitizeIdentityForDesktop(updated)
+          ok: false,
+          code: 'FORBIDDEN',
+          error: 'Remote desktop profile must be edited on its primary PC'
         };
       }));
 
       ipcMain.handle('app:updateSecurityQA', wrapIpcHandler((payload) => {
+        if (desktopAuthLoggedOut) {
+          return { ok: false, code: 'UNAUTHORIZED', error: 'Not signed in' };
+        }
+        const { isHostAccount, hostUuid } = getActiveActorRecord();
+        if (!isHostAccount) {
+          return {
+            ok: false,
+            code: 'FORBIDDEN',
+            error: 'Security Q&A can only be updated on the host PC account'
+          };
+        }
         const updated = db.updateSecurityQA(payload || {});
         meshNetwork.broadcastProfileUpdate();
         return {
           ok: true,
-          identity: sanitizeIdentityForDesktop(updated)
+          identity: sanitizeIdentityForDesktop(updated, { isHostAccount: true, hostUuid })
         };
       }));
 
       ipcMain.handle('app:updateAccountPin', wrapIpcHandler((pin) => {
-        const updated = db.updateLocalPin(pin);
-        meshNetwork.broadcastProfileUpdate();
+        if (desktopAuthLoggedOut) {
+          return { ok: false, code: 'UNAUTHORIZED', error: 'Not signed in' };
+        }
+        const { record, isHostAccount, hostUuid } = getActiveActorRecord();
+        if (isHostAccount) {
+          const updated = db.updateLocalPin(pin);
+          meshNetwork.broadcastProfileUpdate();
+          return {
+            ok: true,
+            identity: sanitizeIdentityForDesktop(updated, { isHostAccount: true, hostUuid })
+          };
+        }
+        if (record.device_type === 'mobile') {
+          const cleanPin = String(pin ?? '').trim();
+          if (!/^\d{4,6}$/.test(cleanPin)) {
+            return { ok: false, error: 'PIN must be 4 to 6 numeric digits' };
+          }
+          const updated = db.updatePeerPin(record.uuid, hashPin(cleanPin));
+          if (typeof meshNetwork.broadcastPeerSync === 'function') {
+            meshNetwork.broadcastPeerSync(updated);
+          }
+          return {
+            ok: true,
+            identity: sanitizeIdentityForDesktop(updated, { isHostAccount: false, hostUuid })
+          };
+        }
         return {
-          ok: true,
-          identity: sanitizeIdentityForDesktop(updated)
+          ok: false,
+          code: 'FORBIDDEN',
+          error: 'PC PIN must be changed on its primary PC'
         };
       }));
 
@@ -418,7 +609,7 @@ if (process.versions && process.versions.electron) {
       }));
 
       ipcMain.handle('app:getPeers', wrapIpcHandler(() => {
-        return sanitizePeersForDesktop(db.getPeers());
+        return buildPeersForDesktopActor(getActiveActorUuid());
       }));
 
       ipcMain.handle('app:getNetworkInfo', wrapIpcHandler(() => {
@@ -434,7 +625,7 @@ if (process.versions && process.versions.electron) {
         return {
           ok: true,
           ...meshNetwork.getNetworkDiscoveryInfo(),
-          peers: sanitizePeersForDesktop(db.getPeers())
+          peers: buildPeersForDesktopActor(getActiveActorUuid())
         };
       }));
 
@@ -442,7 +633,7 @@ if (process.versions && process.versions.electron) {
         const result = await meshNetwork.connectManualPeer(address);
         return {
           ...result,
-          peers: sanitizePeersForDesktop(db.getPeers())
+          peers: buildPeersForDesktopActor(getActiveActorUuid())
         };
       }));
 
@@ -508,29 +699,237 @@ if (process.versions && process.versions.electron) {
           return { ok: false, code: 'PEER_ONLINE', error: 'Cannot remove an online peer' };
         }
         db.deletePeer(targetUuid);
-        const sanitized = sanitizePeersForDesktop(db.getPeers());
+        const sanitized = buildPeersForDesktopActor(getActiveActorUuid());
         broadcastUiEvent('peers:changed', sanitized);
         return { ok: true, peers: sanitized };
       }));
 
+      // Desktop Multi-Account Auth
+      ipcMain.handle('desktop:getAccounts', wrapIpcHandler(() => {
+        const hostId = db.ensureIdentity();
+        const rawAccounts = db.getAllAccounts();
+        const accounts = rawAccounts.map((acc) => {
+          const deviceType = acc.device_type || 'desktop';
+          const isHost = acc.uuid === hostId.uuid;
+          const isOnline = isHost || (
+            meshNetwork && typeof meshNetwork._isPeerLiveOnline === 'function'
+              ? meshNetwork._isPeerLiveOnline(acc.uuid)
+              : Boolean(meshNetwork?.peerSockets?.has(acc.uuid))
+          );
+          return {
+            uuid: acc.uuid,
+            display_name: acc.display_name || acc.name || '',
+            name: acc.name || acc.display_name || '',
+            avatar_data: acc.avatar_data ?? acc.avatar ?? null,
+            avatar: acc.avatar ?? acc.avatar_data ?? null,
+            device_type: deviceType,
+            is_host: isHost,
+            status: isOnline ? 'online' : (acc.status || 'offline'),
+            has_pin: Boolean(acc.has_pin),
+            security_question: deviceType === 'mobile' ? (acc.security_question || '') : '',
+            last_seen: isOnline ? Date.now() : (acc.last_seen || 0)
+          };
+        });
+        return { ok: true, hostUuid: hostId.uuid, accounts };
+      }));
+
+      ipcMain.handle('desktop:login', wrapIpcHandler(async (uuid, pin) => {
+        const targetUuid = String(uuid || '').trim();
+        if (!targetUuid) {
+          return { ok: false, error: 'Account uuid is required' };
+        }
+        const hostId = db.ensureIdentity();
+        const isHost = targetUuid === hostId.uuid;
+        const record = isHost ? hostId : db.getPeer(targetUuid);
+        if (!record) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Account not found' };
+        }
+        if (isHost && !hostId.pin_hash) {
+          const bootstrap = await switchDesktopAccount(hostId.uuid);
+          return { ok: true, identity: bootstrap.identity, bootstrap };
+        }
+        if (!record.pin_hash) {
+          return { ok: false, code: 'PIN_NOT_SET', error: 'Account PIN is not configured' };
+        }
+        if (!verifyPin(pin, record.pin_hash)) {
+          return { ok: false, code: 'INVALID_PIN', error: 'Invalid PIN' };
+        }
+        const bootstrap = await switchDesktopAccount(record.uuid);
+        return { ok: true, identity: bootstrap.identity, bootstrap };
+      }));
+
+      ipcMain.handle('desktop:register', wrapIpcHandler(async (payload, opts) => {
+        const { name, displayName, avatar, avatarData, pin, securityQuestion, securityAnswer } =
+          payload || {};
+        const cleanName = String(name ?? displayName ?? '').trim();
+        const cleanPin = String(pin ?? '').trim();
+        const cleanQuestion = String(securityQuestion ?? '').trim();
+        const cleanAnswer = String(securityAnswer ?? '').trim();
+
+        if (!cleanName) {
+          return { ok: false, error: 'Display name is required' };
+        }
+        if (!/^\d{4,6}$/.test(cleanPin)) {
+          return { ok: false, error: 'PIN must be 4 to 6 numeric digits' };
+        }
+        if (!cleanQuestion || !cleanAnswer) {
+          return { ok: false, error: 'Security question and answer are required' };
+        }
+
+        const recoveryCode = generateRecoveryCode();
+        const hostId = db.ensureIdentity();
+        const peer = db.createStandalonePeer({
+          name: cleanName,
+          avatar: avatar !== undefined ? avatar : (avatarData ?? null),
+          pinHash: hashPin(cleanPin),
+          securityQuestion: cleanQuestion,
+          securityAnswerHash: hashSecurityAnswerSha256(cleanAnswer),
+          recoveryCodeHash: hashRecoveryCode(recoveryCode),
+          gatewayUuid: hostId.uuid
+        });
+
+        if (typeof meshNetwork.broadcastPeerSync === 'function') {
+          meshNetwork.broadcastPeerSync(peer);
+        }
+
+        if (opts?.deferActivate) {
+          pendingDesktopRegisteredUuid = peer.uuid;
+          return {
+            ok: true,
+            uuid: peer.uuid,
+            recoveryCode,
+            identity: sanitizeIdentityForDesktop(peer, { isHostAccount: false, hostUuid: hostId.uuid })
+          };
+        }
+
+        const bootstrap = await switchDesktopAccount(peer.uuid);
+        return {
+          ok: true,
+          uuid: peer.uuid,
+          recoveryCode,
+          identity: bootstrap.identity,
+          bootstrap
+        };
+      }));
+
+      ipcMain.handle('desktop:activateRegistered', wrapIpcHandler(async (uuid) => {
+        const targetUuid = String(uuid || '').trim();
+        if (!pendingDesktopRegisteredUuid || !targetUuid || targetUuid !== pendingDesktopRegisteredUuid) {
+          return { ok: false, code: 'FORBIDDEN', error: 'No pending registered account to activate' };
+        }
+        pendingDesktopRegisteredUuid = null;
+        const bootstrap = await switchDesktopAccount(targetUuid);
+        return { ok: true, identity: bootstrap.identity, bootstrap };
+      }));
+
+      ipcMain.handle('desktop:getRecoveryInfo', wrapIpcHandler((uuid) => {
+        const targetUuid = String(uuid || '');
+        const hostId = db.getIdentity();
+        if (hostId && targetUuid === hostId.uuid) {
+          return { ok: false, error: 'PC PIN must be changed in PC Settings' };
+        }
+        const peer = db.getPeer(targetUuid);
+        if (!peer) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Account not found' };
+        }
+        if ((peer.device_type || 'desktop') !== 'mobile') {
+          return { ok: false, error: 'PC PIN must be changed in PC Settings' };
+        }
+        return {
+          ok: true,
+          uuid: peer.uuid,
+          name: peer.display_name || peer.name || '',
+          device_type: 'mobile',
+          securityQuestion: peer.security_question || '',
+          hasSecurityQA: Boolean(peer.security_answer_hash),
+          hasRecoveryCode: Boolean(peer.recovery_code_hash)
+        };
+      }));
+
+      ipcMain.handle('desktop:recoverPin', wrapIpcHandler(async (payload) => {
+        const { uuid, method, answerOrCode, newPin } = payload || {};
+        if (!uuid) {
+          return { ok: false, error: 'uuid is required' };
+        }
+        const hostId = db.getIdentity();
+        if (hostId && String(uuid) === hostId.uuid) {
+          return { ok: false, error: 'PC PIN must be changed in PC Settings' };
+        }
+        const peer = db.getPeer(String(uuid));
+        if (!peer) {
+          return { ok: false, code: 'NOT_FOUND', error: 'Account not found' };
+        }
+        if ((peer.device_type || 'desktop') !== 'mobile') {
+          return { ok: false, error: 'PC PIN must be changed in PC Settings' };
+        }
+        const cleanNewPin = String(newPin ?? '').trim();
+        if (!/^\d{4,6}$/.test(cleanNewPin)) {
+          return { ok: false, error: 'New PIN must be 4 to 6 numeric digits' };
+        }
+
+        let verified = false;
+        if (method === 'security_qa') {
+          verified = verifySecurityAnswerFlexible(
+            answerOrCode,
+            peer.security_answer_hash,
+            peer.security_answer_salt
+          );
+        } else if (method === 'recovery_code') {
+          verified = verifyRecoveryCode(answerOrCode, peer.recovery_code_hash);
+        } else {
+          return { ok: false, error: 'Invalid recovery method' };
+        }
+
+        if (!verified) {
+          return { ok: false, code: 'INVALID_CREDENTIALS', error: 'Invalid recovery credentials' };
+        }
+
+        const updatedPeer = db.updatePeerPin(peer.uuid, hashPin(cleanNewPin));
+        if (typeof meshNetwork.broadcastPeerSync === 'function') {
+          meshNetwork.broadcastPeerSync(updatedPeer);
+        }
+        const bootstrap = await switchDesktopAccount(updatedPeer.uuid);
+        return { ok: true, identity: bootstrap.identity, bootstrap };
+      }));
+
+      ipcMain.handle('desktop:logout', wrapIpcHandler(async () => {
+        unlockedSet.clear();
+        if (sandboxManager) {
+          await sandboxManager.cleanupAll();
+        }
+        const hostId = db.getIdentity();
+        if (activeDesktopAccountUuid && activeDesktopAccountUuid !== hostId?.uuid) {
+          meshNetwork.unregisterHostedPeer(activeDesktopAccountUuid);
+        }
+        desktopAuthLoggedOut = true;
+        activeDesktopAccountUuid = null;
+        pendingDesktopRegisteredUuid = null;
+        db.setSetting('desktop_logged_out', true);
+        db.setSetting('desktop_active_account_uuid', null);
+        return { ok: true };
+      }));
+
       // Chat & Direct Attachments
       ipcMain.handle('chat:ensureDm', wrapIpcHandler((peerUuid) => {
-        const conv = db.ensureDmConversation(getMyUuid(), peerUuid);
+        const conv = db.ensureDmConversation(getActiveActorUuid(), peerUuid);
         return { ok: true, conversation: conv };
       }));
 
       ipcMain.handle('chat:createGroup', wrapIpcHandler((payload) => {
-        const conv = meshNetwork.createGroup(payload || {});
+        const conv = meshNetwork.createGroup({
+          ...(payload || {}),
+          creatorUuid: getActiveActorUuid()
+        });
         return { ok: true, conversation: conv };
       }));
 
       ipcMain.handle('chat:getMessages', wrapIpcHandler((convId, opts) => {
-        const messages = db.getMessages(convId, { ...(opts || {}), actorUuid: getMyUuid() });
+        const messages = db.getMessages(convId, { ...(opts || {}), actorUuid: getActiveActorUuid() });
         return { ok: true, messages };
       }));
 
       ipcMain.handle('chat:sendMessage', wrapIpcHandler(async (payload) => {
-        const nextPayload = { ...(payload || {}) };
+        const nextPayload = { ...(payload || {}), actorUuid: getActiveActorUuid() };
         if (nextPayload.type === 'voice' && nextPayload.voiceDataUrl) {
           const commaIdx = nextPayload.voiceDataUrl.indexOf(',');
           const rawB64 = commaIdx !== -1
@@ -560,33 +959,86 @@ if (process.versions && process.versions.electron) {
       }));
 
       ipcMain.handle('chat:editMessage', wrapIpcHandler((id, body) => {
-        const message = meshNetwork.editChatMessage(id, body);
+        const message = meshNetwork.editChatMessage(id, body, getActiveActorUuid());
         return { ok: true, message };
       }));
 
       ipcMain.handle('chat:deleteMessage', wrapIpcHandler((id) => {
-        const message = meshNetwork.deleteChatMessage(id);
+        const message = meshNetwork.deleteChatMessage(id, getActiveActorUuid());
         return { ok: true, message };
       }));
 
       ipcMain.handle('chat:toggleReaction', wrapIpcHandler((id, emoji) => {
-        const res = meshNetwork.toggleReaction(id, emoji);
+        const res = meshNetwork.toggleReaction(id, emoji, getActiveActorUuid());
         return { ok: true, ...res };
       }));
 
       ipcMain.handle('chat:sendTyping', wrapIpcHandler((convId, isTyping) => {
-        meshNetwork.sendTyping(convId, Boolean(isTyping));
+        meshNetwork.sendTyping(convId, Boolean(isTyping), getActiveActorUuid());
         return { ok: true };
       }));
 
       ipcMain.handle('chat:markRead', wrapIpcHandler((convId) => {
-        const readIds = meshNetwork.markConversationRead(convId);
+        const readIds = meshNetwork.markConversationRead(convId, getActiveActorUuid());
         return { ok: true, readIds };
+      }));
+
+      const assertConvMember = (convId) => {
+        const actorUuid = getActiveActorUuid();
+        if (!actorUuid || !convId || !db.isConversationMember(convId, actorUuid)) {
+          return { actorUuid: null, forbidden: { ok: false, code: 'FORBIDDEN', error: 'Not a member' } };
+        }
+        return { actorUuid, forbidden: null };
+      };
+
+      ipcMain.handle('chat:setPinned', wrapIpcHandler((convId, isPinned) => {
+        const { actorUuid, forbidden } = assertConvMember(convId);
+        if (forbidden) return forbidden;
+        const state = db.setConversationPinned(convId, actorUuid, Boolean(isPinned));
+        sendToRenderer('conversations:changed', { conversationId: convId, memberUuids: [actorUuid] });
+        return { ok: true, state };
+      }));
+
+      ipcMain.handle('chat:setArchived', wrapIpcHandler((convId, isArchived) => {
+        const { actorUuid, forbidden } = assertConvMember(convId);
+        if (forbidden) return forbidden;
+        const state = db.setConversationArchived(convId, actorUuid, Boolean(isArchived));
+        sendToRenderer('conversations:changed', { conversationId: convId, memberUuids: [actorUuid] });
+        return { ok: true, state };
+      }));
+
+      ipcMain.handle('chat:setUnread', wrapIpcHandler(async (convId, isUnread) => {
+        const { actorUuid, forbidden } = assertConvMember(convId);
+        if (forbidden) return forbidden;
+        const nextUnread = Boolean(isUnread);
+        if (!nextUnread) {
+          await meshNetwork.markConversationRead(convId, actorUuid);
+        }
+        const state = db.setConversationManualUnread(convId, actorUuid, nextUnread);
+        sendToRenderer('conversations:changed', { conversationId: convId, memberUuids: [actorUuid] });
+        return { ok: true, state };
+      }));
+
+      ipcMain.handle('chat:clear', wrapIpcHandler((convId) => {
+        const { actorUuid, forbidden } = assertConvMember(convId);
+        if (forbidden) return forbidden;
+        const state = db.clearConversationForUser(convId, actorUuid);
+        sendToRenderer('conversations:changed', { conversationId: convId, memberUuids: [actorUuid] });
+        return { ok: true, state };
+      }));
+
+      ipcMain.handle('chat:deleteConversation', wrapIpcHandler((convId) => {
+        const { actorUuid, forbidden } = assertConvMember(convId);
+        if (forbidden) return forbidden;
+        const state = db.deleteConversationForUser(convId, actorUuid);
+        sendToRenderer('conversations:changed', { conversationId: convId, memberUuids: [actorUuid] });
+        return { ok: true, state };
       }));
 
       const sendOsPathsHelper = async (convId, osPaths, caption, replyToId) => {
         const list = Array.isArray(osPaths) ? osPaths.filter(Boolean) : [];
         if (list.length === 0) return { ok: false, error: 'No files selected' };
+        const actorUuid = getActiveActorUuid();
         const sent = [];
         for (let i = 0; i < list.length; i++) {
           const att = await sandboxManager.prepareDirectChatAttachment(list[i]);
@@ -598,7 +1050,8 @@ if (process.versions && process.versions.electron) {
             type: msgType,
             body: i === 0 ? (caption || '') : '',
             attachment: att,
-            replyToId: i === 0 ? (replyToId || null) : null
+            replyToId: i === 0 ? (replyToId || null) : null,
+            actorUuid
           });
           sent.push(msg);
         }
@@ -634,7 +1087,7 @@ if (process.versions && process.versions.electron) {
       ipcMain.handle('chat:shareVaultItemToChat', wrapIpcHandler(async (payload) => {
         const { conversationId, relPath, mode = 'deeplink', caption = '', replyToId = null } = payload || {};
         const normRel = normalizeRelPath(relPath);
-        const actorUuid = getMyUuid();
+        const actorUuid = getActiveActorUuid();
 
         if (mode === 'copy') {
           const att = await sandboxManager.prepareIndependentVaultCopyForChat(normRel, actorUuid, unlockedSet);
@@ -647,7 +1100,8 @@ if (process.versions && process.versions.electron) {
             type: msgType,
             body: caption,
             attachment: att,
-            replyToId
+            replyToId,
+            actorUuid
           });
           return { ok: true, message };
         }
@@ -662,7 +1116,8 @@ if (process.versions && process.versions.electron) {
           body: caption,
           vault_link_path: node.rel_path,
           vault_link_is_dir: Boolean(node.is_dir),
-          replyToId
+          replyToId,
+          actorUuid
         });
         return { ok: true, message };
       }));
@@ -882,8 +1337,6 @@ if (process.versions && process.versions.electron) {
     };
 
     const wireEngineEvents = () => {
-      const getMyUuid = () => db.getIdentity()?.uuid || '';
-
       const chatConvEvents = [
         'chat:edit',
         'chat:delete',
@@ -894,16 +1347,19 @@ if (process.versions && process.versions.electron) {
 
       for (const evt of chatConvEvents) {
         meshNetwork.on(evt, (payload) => {
+          if (desktopAuthLoggedOut) return;
           const convId = payload?.conversation_id || payload?.conversationId;
-          const myUuid = getMyUuid();
-          if (!convId || !myUuid || !db.isConversationMember(convId, myUuid)) return;
+          const actorUuid = getActiveActorUuid();
+          if (!convId || !actorUuid || !db.isConversationMember(convId, actorUuid)) return;
           sendToRenderer(evt, payload);
         });
       }
 
       meshNetwork.on('conversations:changed', (payload) => {
-        const myUuid = getMyUuid();
-        if (payload?.conversationId && myUuid && !db.isConversationMember(payload.conversationId, myUuid)) {
+        if (desktopAuthLoggedOut) return;
+        const actorUuid = getActiveActorUuid();
+        if (!actorUuid) return;
+        if (payload?.conversationId && !db.isConversationMember(payload.conversationId, actorUuid)) {
           return;
         }
         sendToRenderer('conversations:changed', payload);
@@ -921,16 +1377,19 @@ if (process.versions && process.versions.electron) {
       }
 
       meshNetwork.on('chat:message', (msg) => {
-        const myUuid = getMyUuid();
-        if (!msg?.conversation_id || !myUuid || !db.isConversationMember(msg.conversation_id, myUuid)) {
+        if (desktopAuthLoggedOut) return;
+        const actorUuid = getActiveActorUuid();
+        if (!msg?.conversation_id || !actorUuid || !db.isConversationMember(msg.conversation_id, actorUuid)) {
           return;
         }
         sendToRenderer('chat:message', msg);
         notifyIncomingMessage(msg);
       });
 
-      meshNetwork.on('peers:changed', (peers) => {
-        sendToRenderer('peers:changed', sanitizePeersForDesktop(peers));
+      meshNetwork.on('peers:changed', () => {
+        if (!desktopAuthLoggedOut) {
+          sendToRenderer('peers:changed', buildPeersForDesktopActor(getActiveActorUuid()));
+        }
         updateTrayMenu();
       });
 
@@ -983,7 +1442,14 @@ if (process.versions && process.versions.electron) {
         } catch (_) {}
       }
       db = new TwinSyncDatabase(dbPath);
-      db.ensureIdentity();
+      const hostId = db.ensureIdentity();
+      desktopAuthLoggedOut = Boolean(db.getSetting('desktop_logged_out', false));
+      const savedActive = db.getSetting('desktop_active_account_uuid', null);
+      if (savedActive && savedActive !== hostId.uuid && db.getPeer(savedActive)) {
+        activeDesktopAccountUuid = savedActive;
+      } else {
+        activeDesktopAccountUuid = hostId.uuid;
+      }
 
       meshNetwork = new MeshNetwork({ db, vaultPaths });
       sandboxManager = new SandboxManager({ db, meshNetwork, vaultPaths });
@@ -993,6 +1459,9 @@ if (process.versions && process.versions.electron) {
       wireEngineEvents();
 
       await meshNetwork.start();
+      if (!desktopAuthLoggedOut && activeDesktopAccountUuid && activeDesktopAccountUuid !== hostId.uuid) {
+        meshNetwork.registerHostedPeer(activeDesktopAccountUuid);
+      }
       await mobileServer.start();
 
       createMainWindow();
@@ -1008,6 +1477,12 @@ if (process.versions && process.versions.electron) {
 
     app.on('before-quit', async () => {
       isQuitting = true;
+      try {
+        const hostUuid = db?.getIdentity()?.uuid;
+        if (!desktopAuthLoggedOut && activeDesktopAccountUuid && activeDesktopAccountUuid !== hostUuid && meshNetwork) {
+          meshNetwork.unregisterHostedPeer(activeDesktopAccountUuid);
+        }
+      } catch (_) {}
       try { if (sandboxManager) await sandboxManager.cleanupAll(); } catch (_) {}
       try { if (mobileServer) await mobileServer.stop(); } catch (_) {}
       try { if (meshNetwork) await meshNetwork.stop(); } catch (_) {}

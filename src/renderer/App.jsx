@@ -30,6 +30,7 @@ export default function App() {
       : { authenticated: !isWebClient, sessionExpired: false, token: '', mode: 'desktop' }
   );
   const [installerInfo, setInstallerInfo] = useState(null);
+  const [desktopLoggedOut, setDesktopLoggedOut] = useState(false);
 
   const [loading, setLoading] = useState(() => !isWebClient || Boolean(webAuthState?.authenticated));
   const [identity, setIdentity] = useState(null);
@@ -107,48 +108,66 @@ export default function App() {
     playNotificationChime();
   }, []);
 
-  const applyBootstrap = useCallback((data, isInitial = false) => {
-    if (!data) return;
-    if (data.identity) {
-      setIdentity(data.identity);
-    }
-    const key =
-      data.masterRecoveryKey ||
-      data.identity?.master_recovery_key ||
-      data.identity?.recovery_key ||
-      data.identity?.recoveryKey;
-    if (key) {
-      setMasterRecoveryKey(key);
-    }
-    if (Array.isArray(data.peers)) {
-      setPeers(data.peers);
-    }
-    if (Array.isArray(data.conversations)) {
-      setConversations(data.conversations);
-    }
-    if (data.presenceMap && typeof data.presenceMap === 'object') {
-      setPresenceMap(data.presenceMap);
-    }
-    if (Array.isArray(data.openSessions)) {
-      setOpenSessions(data.openSessions);
-    }
-    if (isInitial && data.settings) {
-      if (data.settings.theme === 'dark' || data.settings.theme === 'light') {
-        setTheme(data.settings.theme);
+  const applyBootstrap = useCallback(
+    (data, isInitial = false) => {
+      if (!data) return;
+      if (!isWebClient && data?.desktopAuth) {
+        setDesktopLoggedOut(Boolean(data.desktopAuth.loggedOut));
       }
-      if (data.settings.lang === 'ar' || data.settings.lang === 'en') {
-        setLang(data.settings.lang);
+      if (data.identity === null && data?.desktopAuth?.loggedOut) {
+        setIdentity(null);
+        setMasterRecoveryKey('');
+        setPeers([]);
+        setConversations([]);
+        setPresenceMap({});
+        setOpenSessions([]);
+      } else {
+        if (data.identity) {
+          setIdentity(data.identity);
+        }
+        if (data.masterRecoveryKey !== undefined) {
+          setMasterRecoveryKey(data.masterRecoveryKey || '');
+        } else {
+          const key =
+            data.identity?.master_recovery_key ||
+            data.identity?.recovery_key ||
+            data.identity?.recoveryKey;
+          if (key !== undefined) {
+            setMasterRecoveryKey(key || '');
+          }
+        }
+        if (Array.isArray(data.peers)) {
+          setPeers(data.peers);
+        }
+        if (Array.isArray(data.conversations)) {
+          setConversations(data.conversations);
+        }
+        if (data.presenceMap && typeof data.presenceMap === 'object') {
+          setPresenceMap(data.presenceMap);
+        }
+        if (Array.isArray(data.openSessions)) {
+          setOpenSessions(data.openSessions);
+        }
       }
-      if (data.settings.sound_muted !== undefined) {
-        const muted =
-          data.settings.sound_muted === true ||
-          data.settings.sound_muted === 'true' ||
-          data.settings.sound_muted === 1 ||
-          data.settings.sound_muted === '1';
-        setSoundMuted(muted);
+      if (isInitial && data.settings) {
+        if (data.settings.theme === 'dark' || data.settings.theme === 'light') {
+          setTheme(data.settings.theme);
+        }
+        if (data.settings.lang === 'ar' || data.settings.lang === 'en') {
+          setLang(data.settings.lang);
+        }
+        if (data.settings.sound_muted !== undefined) {
+          const muted =
+            data.settings.sound_muted === true ||
+            data.settings.sound_muted === 'true' ||
+            data.settings.sound_muted === 1 ||
+            data.settings.sound_muted === '1';
+          setSoundMuted(muted);
+        }
       }
-    }
-  }, []);
+    },
+    [isWebClient]
+  );
 
   const refreshBootstrap = useCallback(async () => {
     const api = window.twinsync || window.workmesh;
@@ -483,10 +502,25 @@ export default function App() {
     [refreshBootstrap, t]
   );
 
-  const handleWebLogout = useCallback(async () => {
+  const handleLogout = useCallback(async () => {
     const api = window.twinsync || window.workmesh;
-    await api?.webLogout?.();
-  }, []);
+    if (isWebClient) {
+      await api?.webLogout?.();
+      return;
+    }
+    await api?.desktopLogout?.();
+    setIdentity(null);
+    setMasterRecoveryKey('');
+    setPeers([]);
+    setConversations([]);
+    setPresenceMap({});
+    setOpenSessions([]);
+    setActiveChatId(null);
+    setVaultDeepLink(null);
+    setViewMode('chats');
+    setDesktopLoggedOut(true);
+    showToast(t('desktopLoggedOutToast'), 'info');
+  }, [isWebClient, showToast, t]);
 
   const handleFixNetworkHealth = useCallback(async () => {
     const api = window.twinsync || window.workmesh;
@@ -530,10 +564,11 @@ export default function App() {
 
   const totalUnread = useMemo(
     () =>
-      conversations.reduce(
-        (sum, conv) => sum + (Number(conv.unreadCount) || 0),
-        0
-      ),
+      conversations.reduce((sum, conv) => {
+        if (conv.isArchived) return sum;
+        const count = Number(conv.unreadCount) || (conv.manualUnread ? 1 : 0);
+        return sum + count;
+      }, 0),
     [conversations]
   );
 
@@ -633,6 +668,35 @@ export default function App() {
     );
   }
 
+  if (!isWebClient && !loading && desktopLoggedOut) {
+    return (
+      <>
+        <WebPortalAuth
+          isDesktopApp={true}
+          t={t}
+          lang={lang}
+          theme={theme}
+          onToggleTheme={() => handleChangeTheme(theme === 'dark' ? 'light' : 'dark')}
+          onToggleLang={() => handleChangeLang(lang === 'ar' ? 'en' : 'ar')}
+          onAuthenticated={(authRes) => {
+            setDesktopLoggedOut(false);
+            setActiveChatId(null);
+            setVaultDeepLink(null);
+            setViewMode('chats');
+            if (authRes?.bootstrap) {
+              applyBootstrap(authRes.bootstrap, true);
+            } else {
+              refreshBootstrap();
+            }
+            showToast(t('desktopSwitchedAccountToast'), 'success');
+          }}
+          onToast={showToast}
+        />
+        {toastStack}
+      </>
+    );
+  }
+
   const needsOnboarding = Boolean(
     !isWebClient && identity && !(identity.onboarded || identity.onboarding_done)
   );
@@ -650,7 +714,7 @@ export default function App() {
         onlinePeerCount={onlinePeerCount}
         isWebClient={isWebClient}
         installerInfo={installerInfo}
-        onLogout={handleWebLogout}
+        onLogout={handleLogout}
       />
 
       {/* Main Active Workspace */}
@@ -762,7 +826,7 @@ export default function App() {
             peers={peers}
             isWebClient={isWebClient}
             installerInfo={installerInfo}
-            onLogout={handleWebLogout}
+            onLogout={handleLogout}
             onChangeTheme={handleChangeTheme}
             onChangeLang={handleChangeLang}
             onChangeSoundMuted={handleChangeSoundMuted}

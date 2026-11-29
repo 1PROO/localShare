@@ -124,7 +124,28 @@
       securityQ1: 'ما اسم أول مدرسة التحقت بها؟',
       securityQ2: 'ما اسم مدينتك المفضلة؟',
       securityQ3: 'ما اسم صديق طفولتك المفضل؟',
-      securityQ4: 'ما هو طراز أول سيارة أو هاتف امتلكته؟'
+      securityQ4: 'ما هو طراز أول سيارة أو هاتف امتلكته؟',
+      developedBy: 'من تطوير مستر أيمن أكرم',
+      pinChat: 'تثبيت المحادثة',
+      unpinChat: 'إلغاء تثبيت المحادثة',
+      archiveChat: 'أرشفة المحادثة',
+      unarchiveChat: 'إلغاء الأرشفة',
+      archivedChats: 'المحادثات المؤرشفة',
+      backToChats: 'العودة للمحادثات',
+      markUnread: 'تحديد كغير مقروءة',
+      markRead: 'تحديد كمقروءة',
+      clearChat: 'مسح محتوى المحادثة',
+      deleteChat: 'حذف المحادثة',
+      confirmClearChat: 'هل تريد مسح جميع الرسائل من هذه المحادثة؟ (لك فقط)',
+      confirmDeleteChat: 'هل تريد حذف هذه المحادثة من قائمتك؟',
+      chatCleared: 'تم مسح محتوى المحادثة',
+      chatDeleted: 'تم حذف المحادثة',
+      chatPinned: 'تم تثبيت المحادثة',
+      chatUnpinned: 'تم إلغاء التثبيت',
+      chatArchived: 'تمت أرشفة المحادثة',
+      chatUnarchived: 'تمت استعادة المحادثة من الأرشيف',
+      chatMarkedUnread: 'تم التحديد كغير مقروءة',
+      chatMarkedRead: 'تم التحديد كمقروءة'
     },
     en: {
       appName: 'TwinSync Pro',
@@ -248,7 +269,28 @@
       securityQ1: 'What is the name of your first school?',
       securityQ2: 'What is your favorite city?',
       securityQ3: 'What is your childhood best friend’s name?',
-      securityQ4: 'What was your first car or phone model?'
+      securityQ4: 'What was your first car or phone model?',
+      developedBy: 'Developed by Mr. Ayman Akram',
+      pinChat: 'Pin chat',
+      unpinChat: 'Unpin chat',
+      archiveChat: 'Archive chat',
+      unarchiveChat: 'Unarchive chat',
+      archivedChats: 'Archived Chats',
+      backToChats: 'Back to Chats',
+      markUnread: 'Mark as unread',
+      markRead: 'Mark as read',
+      clearChat: 'Clear messages',
+      deleteChat: 'Delete chat',
+      confirmClearChat: 'Clear all messages in this chat? (Only for you)',
+      confirmDeleteChat: 'Delete this chat from your list?',
+      chatCleared: 'Chat messages cleared',
+      chatDeleted: 'Chat deleted',
+      chatPinned: 'Chat pinned',
+      chatUnpinned: 'Chat unpinned',
+      chatArchived: 'Chat archived',
+      chatUnarchived: 'Chat unarchived',
+      chatMarkedUnread: 'Marked as unread',
+      chatMarkedRead: 'Marked as read'
     }
   };
 
@@ -278,6 +320,7 @@
     conversations: [],
     presenceMap: {},
     activeConvId: null,
+    showArchived: false,
     messages: [],
     replyTo: null,
     typingMap: {},
@@ -510,6 +553,8 @@
     document.getElementById('portal-btn-desktop-ui').textContent = '🖥️ ' + t('fullDesktopUi');
     document.getElementById('portal-btn-desktop-ui').title = t('fullDesktopUi');
     document.getElementById('portal-subtitle').textContent = t('portalSubtitle');
+    const portalDevCreditEl = document.getElementById('portal-dev-credit');
+    if (portalDevCreditEl) portalDevCreditEl.textContent = t('developedBy');
     renderInstallerBanner();
     document.getElementById('auth-tab-login').textContent = t('tabLoginExisting');
     document.getElementById('auth-tab-register').textContent = t('tabCreateAccount');
@@ -660,6 +705,7 @@
     state.conversations = [];
     state.presenceMap = {};
     state.activeConvId = null;
+    state.showArchived = false;
     state.messages = [];
     state.replyTo = null;
     state.typingMap = {};
@@ -1369,9 +1415,18 @@
     const query = (document.getElementById('conv-search').value || '').trim().toLowerCase();
 
     let totalUnread = 0;
+    let totalArchivedCount = 0;
     for (const c of state.conversations) {
-      totalUnread += Number(c.unreadCount || 0);
+      if (c.isArchived) {
+        totalArchivedCount += 1;
+        continue;
+      }
+      totalUnread += Number(c.unreadCount || 0) || (c.manualUnread ? 1 : 0);
     }
+    if (totalArchivedCount === 0 && state.showArchived) {
+      state.showArchived = false;
+    }
+
     const navBadge = document.getElementById('nav-unread-badge');
     const railBadge = document.getElementById('rail-unread-badge');
     [navBadge, railBadge].forEach((b) => {
@@ -1389,12 +1444,55 @@
       return getConvTitle(c).toLowerCase().includes(query);
     });
 
-    if (filtered.length === 0) {
+    const active = filtered.filter((c) => !c.isArchived);
+    const archived = filtered.filter((c) => Boolean(c.isArchived));
+
+    let headerHtml = '';
+    let visibleConvs = filtered;
+
+    if (!query) {
+      if (state.showArchived) {
+        const backArrow = state.lang === 'ar' ? '→' : '←';
+        headerHtml = `<button type="button" id="btn-back-from-archived" class="archived-banner-row is-back">
+          <span class="archived-banner-main">
+            <span aria-hidden="true">${backArrow}</span>
+            <span>${escapeHtml(t('backToChats'))}</span>
+          </span>
+          <span class="archived-banner-meta">
+            <span class="archived-count">${archived.length}</span>
+          </span>
+        </button>`;
+        visibleConvs = archived;
+      } else {
+        if (archived.length > 0) {
+          let archivedUnread = 0;
+          for (const c of archived) {
+            archivedUnread += Number(c.unreadCount || 0) || (c.manualUnread ? 1 : 0);
+          }
+          const archUnreadHtml = archivedUnread > 0
+            ? `<span class="badge">${archivedUnread}</span>`
+            : '';
+          headerHtml = `<button type="button" id="btn-open-archived" class="archived-banner-row">
+            <span class="archived-banner-main">
+              <span aria-hidden="true">📦</span>
+              <span>${escapeHtml(t('archivedChats'))}</span>
+            </span>
+            <span class="archived-banner-meta">
+              ${archUnreadHtml}
+              <span class="archived-count">${archived.length}</span>
+            </span>
+          </button>`;
+        }
+        visibleConvs = active;
+      }
+    }
+
+    if (visibleConvs.length === 0 && !headerHtml) {
       list.innerHTML = `<div class="center-card muted">${escapeHtml(t('emptyChats'))}</div>`;
       return;
     }
 
-    list.innerHTML = filtered.map((conv) => {
+    const rowsHtml = visibleConvs.map((conv) => {
       const title = getConvTitle(conv);
       const avatarData = conv.type === 'group' ? conv.avatar_data : getEntityAvatar(conv.peer);
       const lastMsg = conv.lastMessage;
@@ -1406,7 +1504,16 @@
         else if (lastMsg.type === 'vault_link') snippet = '🔗 ' + t('vaultLinkLabel');
         else snippet = '📎 File';
       }
-      const unreadHtml = conv.unreadCount > 0 ? `<span class="badge">${conv.unreadCount}</span>` : '';
+      const unreadCount = Number(conv.unreadCount || 0);
+      let unreadHtml = '';
+      if (unreadCount > 0) {
+        unreadHtml = `<span class="badge">${unreadCount}</span>`;
+      } else if (conv.manualUnread) {
+        unreadHtml = `<span class="unread-dot" title="${escapeHtml(t('markUnread'))}"></span>`;
+      }
+      const pinHtml = conv.isPinned && !conv.isArchived
+        ? `<span class="conv-pin-icon" title="${escapeHtml(t('pinChat'))}">📌</span>`
+        : '';
       const timeStr = lastMsg ? formatTime(lastMsg.created_at) : '';
       const isOnline = conv.type === 'dm' && conv.peer && conv.peer.status === 'online';
       const deviceBadge = conv.type === 'dm' && conv.peer ? `<span class="device-badge">${getDeviceBadge(conv.peer)}</span>` : '';
@@ -1417,7 +1524,7 @@
         <div class="item-body">
           <div class="item-top">
             <span class="item-title">${isOnline ? '<span class="dot online"></span>' : ''}${deviceBadge}<span>${escapeHtml(title)}</span></span>
-            <span class="item-time">${escapeHtml(timeStr)}</span>
+            <span class="item-time">${pinHtml}${escapeHtml(timeStr)}</span>
           </div>
           <div class="item-top">
             <span class="item-sub">${escapeHtml(snippet)}</span>
@@ -1427,9 +1534,336 @@
       </div>`;
     }).join('');
 
+    list.innerHTML = headerHtml + rowsHtml;
+
+    const openArchivedBtn = document.getElementById('btn-open-archived');
+    if (openArchivedBtn) {
+      openArchivedBtn.addEventListener('click', () => {
+        state.showArchived = true;
+        renderConversations();
+      });
+    }
+    const backArchivedBtn = document.getElementById('btn-back-from-archived');
+    if (backArchivedBtn) {
+      backArchivedBtn.addEventListener('click', () => {
+        state.showArchived = false;
+        renderConversations();
+      });
+    }
+
     list.querySelectorAll('[data-conv-id]').forEach((el) => {
-      el.addEventListener('click', () => openConversation(el.getAttribute('data-conv-id')));
+      const convId = el.getAttribute('data-conv-id');
+      const conv = state.conversations.find((c) => c.id === convId);
+      if (!conv) return;
+
+      let startX = 0;
+      let startY = 0;
+      let longPressTimer = null;
+      let longPressFired = false;
+      let suppressClickUntil = 0;
+
+      const cancelLongPress = () => {
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+      };
+
+      const openMenuAt = (coords) => {
+        if (window.innerWidth >= 768 && coords) {
+          openConvDesktopContextMenu(coords, conv);
+        } else {
+          openConvMobileBottomSheet(conv);
+        }
+      };
+
+      el.addEventListener('click', () => {
+        if (suppressClickUntil > Date.now()) return;
+        openConversation(convId);
+      });
+
+      el.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (Date.now() - state.lastTouchTime < 900) return;
+        openMenuAt({ x: ev.clientX, y: ev.clientY });
+      });
+
+      el.addEventListener('touchstart', (ev) => {
+        if (ev.touches.length !== 1) {
+          cancelLongPress();
+          return;
+        }
+        state.lastTouchTime = Date.now();
+        startX = ev.touches[0].clientX;
+        startY = ev.touches[0].clientY;
+        longPressFired = false;
+
+        cancelLongPress();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          longPressFired = true;
+          suppressClickUntil = Date.now() + 900;
+          state.lastTouchTime = Date.now();
+          if (navigator.vibrate) navigator.vibrate(15);
+          openMenuAt({ x: startX, y: startY });
+        }, 500);
+      }, { passive: true });
+
+      el.addEventListener('touchmove', (ev) => {
+        if (ev.touches.length !== 1) {
+          cancelLongPress();
+          return;
+        }
+        const dx = ev.touches[0].clientX - startX;
+        const dy = ev.touches[0].clientY - startY;
+        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+          cancelLongPress();
+        }
+      }, { passive: true });
+
+      el.addEventListener('touchend', (ev) => {
+        state.lastTouchTime = Date.now();
+        cancelLongPress();
+        if (longPressFired) {
+          suppressClickUntil = Date.now() + 900;
+          ev.preventDefault();
+        }
+      }, { passive: false });
+
+      el.addEventListener('touchcancel', () => {
+        cancelLongPress();
+      });
     });
+  }
+
+  function positionFloatingMenu(menu, coords) {
+    menu.style.left = '0px';
+    menu.style.top = '0px';
+    const rect = menu.getBoundingClientRect();
+    const pad = 10;
+    let left = coords.x;
+    let top = coords.y;
+    if (left + rect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - rect.width - pad);
+    }
+    if (top + rect.height > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - rect.height - pad);
+    }
+    left = Math.max(pad, left);
+    top = Math.max(pad, top);
+    menu.style.left = left + 'px';
+    menu.style.top = top + 'px';
+  }
+
+  function openBottomSheetWithNodes(nodes) {
+    closeContextOverlays();
+    const backdrop = document.getElementById('bottom-sheet-backdrop');
+    const sheet = document.getElementById('bottom-sheet');
+    const handle = document.createElement('div');
+    handle.className = 'sheet-handle';
+    sheet.appendChild(handle);
+    sheet.appendChild(nodes);
+    backdrop.classList.remove('hidden');
+  }
+
+  function openConfirmActionModal(title, message, confirmLabel, isDanger, onConfirm) {
+    const wrap = document.createElement('div');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '14px';
+
+    const desc = document.createElement('p');
+    desc.style.margin = '0';
+    desc.style.fontSize = '14px';
+    desc.style.color = 'var(--text)';
+    desc.textContent = message;
+    wrap.appendChild(desc);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '8px';
+    actions.style.justifyContent = 'flex-end';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-ghost btn-sm';
+    cancelBtn.textContent = t('cancel');
+    cancelBtn.addEventListener('click', () => closeModal());
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.className = isDanger ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
+    okBtn.textContent = confirmLabel;
+    okBtn.addEventListener('click', async () => {
+      okBtn.disabled = true;
+      try {
+        await onConfirm();
+        closeModal();
+      } catch (err) {
+        okBtn.disabled = false;
+        showToast(err.message);
+      }
+    });
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    wrap.appendChild(actions);
+
+    openModal(title, wrap);
+  }
+
+  async function togglePinConversation(conv) {
+    try {
+      await apiFetch('/api/conversations/' + encodeURIComponent(conv.id) + '/pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isPinned: !conv.isPinned })
+      });
+      await refreshBootstrap();
+      showToast(t(conv.isPinned ? 'chatUnpinned' : 'chatPinned'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function toggleArchiveConversation(conv) {
+    try {
+      await apiFetch('/api/conversations/' + encodeURIComponent(conv.id) + '/archive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isArchived: !conv.isArchived })
+      });
+      await refreshBootstrap();
+      showToast(t(conv.isArchived ? 'chatUnarchived' : 'chatArchived'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function toggleUnreadConversation(conv, isUnread) {
+    try {
+      await apiFetch('/api/conversations/' + encodeURIComponent(conv.id) + '/unread', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isUnread: Boolean(isUnread) })
+      });
+      await refreshBootstrap();
+      showToast(t(isUnread ? 'chatMarkedUnread' : 'chatMarkedRead'));
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function confirmClearConversation(conv) {
+    openConfirmActionModal(
+      t('clearChat'),
+      t('confirmClearChat'),
+      t('clearChat'),
+      false,
+      async () => {
+        await apiFetch('/api/conversations/' + encodeURIComponent(conv.id) + '/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        if (conv.id === state.activeConvId) {
+          state.messages = [];
+          const msgList = document.getElementById('messages-list');
+          if (msgList) msgList.innerHTML = '';
+          setReplyTo(null);
+        }
+        await refreshBootstrap();
+        showToast(t('chatCleared'));
+      }
+    );
+  }
+
+  function confirmDeleteConversation(conv) {
+    openConfirmActionModal(
+      t('deleteChat'),
+      t('confirmDeleteChat'),
+      t('deleteChat'),
+      true,
+      async () => {
+        await apiFetch('/api/conversations/' + encodeURIComponent(conv.id), {
+          method: 'DELETE'
+        });
+        if (conv.id === state.activeConvId) {
+          state.messages = [];
+          const msgList = document.getElementById('messages-list');
+          if (msgList) msgList.innerHTML = '';
+          setReplyTo(null);
+          closeConversationMobile();
+        }
+        await refreshBootstrap();
+        showToast(t('chatDeleted'));
+      }
+    );
+  }
+
+  function buildConvContextMenuNodes(conv, onDone) {
+    const frag = document.createDocumentFragment();
+    const header = document.createElement('div');
+    header.className = 'ctx-conv-header';
+    header.textContent = getConvTitle(conv);
+    frag.appendChild(header);
+
+    const addAction = (icon, label, handler, isDanger) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-action-btn' + (isDanger ? ' danger' : '');
+      btn.innerHTML = `<span>${icon}</span><span>${escapeHtml(label)}</span>`;
+      btn.addEventListener('click', () => {
+        onDone();
+        handler();
+      });
+      frag.appendChild(btn);
+    };
+
+    if (!conv.isArchived) {
+      addAction(
+        '📌',
+        conv.isPinned ? t('unpinChat') : t('pinChat'),
+        () => togglePinConversation(conv)
+      );
+    }
+
+    addAction(
+      '📦',
+      conv.isArchived ? t('unarchiveChat') : t('archiveChat'),
+      () => toggleArchiveConversation(conv)
+    );
+
+    const isCurrentlyUnread = Number(conv.unreadCount || 0) > 0 || Boolean(conv.manualUnread);
+    addAction(
+      isCurrentlyUnread ? '✉️' : '📩',
+      isCurrentlyUnread ? t('markRead') : t('markUnread'),
+      () => toggleUnreadConversation(conv, !isCurrentlyUnread)
+    );
+
+    const divider = document.createElement('div');
+    divider.className = 'ctx-divider';
+    frag.appendChild(divider);
+
+    addAction('🧹', t('clearChat'), () => confirmClearConversation(conv));
+    addAction('🗑️', t('deleteChat'), () => confirmDeleteConversation(conv), true);
+
+    return frag;
+  }
+
+  function openConvDesktopContextMenu(coords, conv) {
+    if (!conv) return;
+    closeContextOverlays();
+    const menu = document.getElementById('msg-context-menu');
+    menu.appendChild(buildConvContextMenuNodes(conv, closeContextOverlays));
+    menu.classList.remove('hidden');
+    positionFloatingMenu(menu, coords);
+  }
+
+  function openConvMobileBottomSheet(conv) {
+    if (!conv) return;
+    openBottomSheetWithNodes(buildConvContextMenuNodes(conv, closeContextOverlays));
   }
 
   async function startDmWithPeer(peerUuid) {
@@ -1608,36 +2042,12 @@
     const menu = document.getElementById('msg-context-menu');
     menu.appendChild(buildContextMenuNodes(msgObj, closeContextOverlays));
     menu.classList.remove('hidden');
-
-    // Measure & clamp cleanly inside viewport
-    menu.style.left = '0px';
-    menu.style.top = '0px';
-    const rect = menu.getBoundingClientRect();
-    const pad = 10;
-    let left = coords.x;
-    let top = coords.y;
-    if (left + rect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - rect.width - pad);
-    }
-    if (top + rect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - rect.height - pad);
-    }
-    left = Math.max(pad, left);
-    top = Math.max(pad, top);
-    menu.style.left = left + 'px';
-    menu.style.top = top + 'px';
+    positionFloatingMenu(menu, coords);
   }
 
   function openMobileBottomSheet(msgObj) {
     if (!msgObj || msgObj.is_deleted || msgObj.deleted_at) return;
-    closeContextOverlays();
-    const backdrop = document.getElementById('bottom-sheet-backdrop');
-    const sheet = document.getElementById('bottom-sheet');
-    const handle = document.createElement('div');
-    handle.className = 'sheet-handle';
-    sheet.appendChild(handle);
-    sheet.appendChild(buildContextMenuNodes(msgObj, closeContextOverlays));
-    backdrop.classList.remove('hidden');
+    openBottomSheetWithNodes(buildContextMenuNodes(msgObj, closeContextOverlays));
   }
 
   function openEditMessageModal(msgObj) {

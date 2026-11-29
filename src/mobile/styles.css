@@ -166,6 +166,23 @@ html, body {
   color: var(--muted);
 }
 
+.portal-dev-credit {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  text-align: center;
+  margin-top: 2px;
+}
+
 .alert-banner {
   padding: 10px 12px;
   border-radius: 12px;
@@ -907,6 +924,9 @@ html, body {
   font-size: 11px;
   color: var(--muted);
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .badge {
@@ -916,6 +936,61 @@ html, body {
   padding: 2px 7px;
   font-size: 11px;
   font-weight: 700;
+}
+
+.unread-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.conv-pin-icon {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+.archived-banner-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.archived-banner-row:hover {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.archived-banner-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.archived-banner-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.archived-count {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
 }
 
 /* =========================================================================
@@ -1347,6 +1422,24 @@ html, body {
 
 .ctx-action-btn.danger:hover {
   background: var(--danger-soft);
+}
+
+.ctx-conv-header {
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 4px;
 }
 
 .bottom-sheet-backdrop {

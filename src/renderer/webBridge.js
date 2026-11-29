@@ -611,6 +611,40 @@ function buildWebApi() {
         body: {}
       }),
 
+    chatPin: (convId, isPinned) =>
+      apiRequest(`/api/conversations/${encodeURIComponent(convId)}/pin`, {
+        method: 'POST',
+        body: { isPinned: Boolean(isPinned) },
+        allowStructuredErrors: true
+      }),
+
+    chatArchive: (convId, isArchived) =>
+      apiRequest(`/api/conversations/${encodeURIComponent(convId)}/archive`, {
+        method: 'POST',
+        body: { isArchived: Boolean(isArchived) },
+        allowStructuredErrors: true
+      }),
+
+    chatMarkUnread: (convId, isUnread) =>
+      apiRequest(`/api/conversations/${encodeURIComponent(convId)}/unread`, {
+        method: 'POST',
+        body: { isUnread: Boolean(isUnread) },
+        allowStructuredErrors: true
+      }),
+
+    chatClear: (convId) =>
+      apiRequest(`/api/conversations/${encodeURIComponent(convId)}/clear`, {
+        method: 'POST',
+        body: {},
+        allowStructuredErrors: true
+      }),
+
+    chatDelete: (convId) =>
+      apiRequest(`/api/conversations/${encodeURIComponent(convId)}`, {
+        method: 'DELETE',
+        allowStructuredErrors: true
+      }),
+
     pickAndSendChatFiles: async (convId, caption = '', replyToId = null) => {
       const files = await pickBrowserFiles({ multiple: true });
       if (!files || files.length === 0) {

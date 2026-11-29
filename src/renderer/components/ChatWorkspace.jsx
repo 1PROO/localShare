@@ -37,7 +37,15 @@ import {
   MessageSquare,
   Sparkles,
   CheckCircle2,
-  FolderPlus
+  FolderPlus,
+  Pin,
+  PinOff,
+  Archive,
+  ArchiveRestore,
+  Mail,
+  MailOpen,
+  Info,
+  Eraser
 } from 'lucide-react';
 import { UserAvatar, DeviceTypeBadge, copyTextSafe } from './OnboardingModal';
 
@@ -390,6 +398,11 @@ export default function ChatWorkspace({
   const [editingMsg, setEditingMsg] = useState(null);
   const [editBody, setEditBody] = useState('');
   const [msgMenu, setMsgMenu] = useState(null); // { msg, x, y }
+  const [chatCtxMenu, setChatCtxMenu] = useState(null); // { conv, x, y }
+  const [showArchived, setShowArchived] = useState(false);
+  const [chatInfoModal, setChatInfoModal] = useState(null); // conv | null
+  const [chatConfirmModal, setChatConfirmModal] = useState(null); // { kind: 'clear'|'delete', conv } | null
+  const [chatActionBusy, setChatActionBusy] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState(null);
 
   // Typing & transfer progress
@@ -428,6 +441,7 @@ export default function ChatWorkspace({
   const blobCacheRef = useRef(new Map());
   const messagesEndRef = useRef(null);
   const msgMenuRef = useRef(null);
+  const chatCtxMenuRef = useRef(null);
   const composerInputRef = useRef(null);
   const typingThrottleRef = useRef(0);
   const typingStopTimerRef = useRef(null);
@@ -489,8 +503,34 @@ export default function ChatWorkspace({
     };
   }, [msgMenu]);
 
+  // Close floating conversation context menu on outside click, Escape, scroll, or resize
+  useEffect(() => {
+    if (!chatCtxMenu) return undefined;
+    const handlePointerDown = (e) => {
+      if (chatCtxMenuRef.current && chatCtxMenuRef.current.contains(e.target)) return;
+      setChatCtxMenu(null);
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setChatCtxMenu(null);
+      }
+    };
+    const handleDismiss = () => setChatCtxMenu(null);
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleDismiss);
+    window.addEventListener('scroll', handleDismiss, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleDismiss);
+      window.removeEventListener('scroll', handleDismiss, true);
+    };
+  }, [chatCtxMenu]);
+
   const openMessageMenu = useCallback((e, msg) => {
     if (!msg || msg.deleted_at) return;
+    setChatCtxMenu(null);
     const menuW = 228;
     const menuH = 268;
     let rawX = e.clientX;
@@ -508,6 +548,139 @@ export default function ChatWorkspace({
     const y = Math.max(8, Math.min(preferredY, maxY));
     setMsgMenu({ msg, x, y });
   }, []);
+
+  const openChatContextMenu = useCallback(
+    (e, conv) => {
+      if (!conv) return;
+      setMsgMenu(null);
+      const menuW = 232;
+      const menuH = conv.isArchived ? 260 : 300;
+      let rawX = e.clientX;
+      let rawY = e.clientY;
+      if (!rawX && !rawY && e.currentTarget) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        rawX = isRtl ? rect.right : rect.left;
+        rawY = rect.bottom + 4;
+      }
+      const maxX = Math.max(8, window.innerWidth - menuW - 8);
+      const maxY = Math.max(8, window.innerHeight - menuH - 8);
+      const preferredX = isRtl
+        ? rawX - menuW >= 8
+          ? rawX - menuW
+          : rawX
+        : rawX + menuW > window.innerWidth - 8
+          ? rawX - menuW
+          : rawX;
+      const preferredY = rawY + menuH > window.innerHeight - 8 ? rawY - menuH : rawY;
+      const x = Math.max(8, Math.min(preferredX, maxX));
+      const y = Math.max(8, Math.min(preferredY, maxY));
+      setChatCtxMenu({ conv, x, y });
+    },
+    [isRtl]
+  );
+
+  const handleTogglePinChat = async (conv) => {
+    setChatCtxMenu(null);
+    if (!conv?.id) return;
+    try {
+      const nextPinned = !conv.isPinned;
+      const res = await getApi()?.chatPin?.(conv.id, nextPinned);
+      if (res && res.ok === false) {
+        throw new Error(res.error || t('error'));
+      }
+      await onRefreshConversations?.();
+      onToast?.(
+        t(
+          conv.isPinned ? 'chatUnpinnedToast' : 'chatPinnedToast',
+          conv.isPinned ? 'Chat unpinned' : 'Chat pinned'
+        ),
+        'success'
+      );
+    } catch (err) {
+      onToast?.(err?.message || t('error'), 'error');
+    }
+  };
+
+  const handleToggleArchiveChat = async (conv) => {
+    setChatCtxMenu(null);
+    if (!conv?.id) return;
+    try {
+      const nextArchived = !conv.isArchived;
+      const res = await getApi()?.chatArchive?.(conv.id, nextArchived);
+      if (res && res.ok === false) {
+        throw new Error(res.error || t('error'));
+      }
+      await onRefreshConversations?.();
+      onToast?.(
+        t(
+          conv.isArchived ? 'chatUnarchivedToast' : 'chatArchivedToast',
+          conv.isArchived ? 'Chat unarchived' : 'Chat archived'
+        ),
+        'info'
+      );
+    } catch (err) {
+      onToast?.(err?.message || t('error'), 'error');
+    }
+  };
+
+  const handleToggleUnreadChat = async (conv) => {
+    setChatCtxMenu(null);
+    if (!conv?.id) return;
+    const isUnreadNow = Number(conv.unreadCount || 0) > 0 || Boolean(conv.manualUnread);
+    const nextUnread = !isUnreadNow;
+    try {
+      const res = await getApi()?.chatMarkUnread?.(conv.id, nextUnread);
+      if (res && res.ok === false) {
+        throw new Error(res.error || t('error'));
+      }
+      await onRefreshConversations?.();
+      onToast?.(
+        t(
+          nextUnread ? 'chatMarkedUnreadToast' : 'chatMarkedReadToast',
+          nextUnread ? 'Marked as unread' : 'Marked as read'
+        ),
+        'info'
+      );
+    } catch (err) {
+      onToast?.(err?.message || t('error'), 'error');
+    }
+  };
+
+  const handleConfirmChatModal = async () => {
+    if (!chatConfirmModal?.conv?.id || chatActionBusy) return;
+    const { kind, conv } = chatConfirmModal;
+    setChatActionBusy(true);
+    try {
+      if (kind === 'clear') {
+        const res = await getApi()?.chatClear?.(conv.id);
+        if (res && res.ok === false) {
+          throw new Error(res.error || t('error'));
+        }
+        if (conv.id === activeChatId) {
+          setMessages([]);
+        }
+        await onRefreshConversations?.();
+        onToast?.(t('chatClearedToast', 'Messages cleared'), 'info');
+      } else if (kind === 'delete') {
+        const res = await getApi()?.chatDelete?.(conv.id);
+        if (res && res.ok === false) {
+          throw new Error(res.error || t('error'));
+        }
+        if (conv.id === activeChatId) {
+          onSelectChat?.(null);
+          setMessages([]);
+          if (compact) setCompactShowThread(false);
+        }
+        await onRefreshConversations?.();
+        onToast?.(t('chatDeletedToast', 'Chat deleted'), 'info');
+      }
+      setChatConfirmModal(null);
+    } catch (err) {
+      onToast?.(err?.message || t('error'), 'error');
+    } finally {
+      setChatActionBusy(false);
+    }
+  };
 
   const getCachedBlobUrl = useCallback(async (blobId, fileName) => {
     const key = `${blobId}:${fileName}`;
@@ -1417,6 +1590,32 @@ export default function ChatWorkspace({
     });
   }, [conversations, qLower, t]);
 
+  const { activeConvs, archivedConvs, archivedUnread } = useMemo(() => {
+    const active = [];
+    const archived = [];
+    let unread = 0;
+    for (const c of filteredConversations) {
+      if (c.isArchived) {
+        archived.push(c);
+        unread += Number(c.unreadCount) || (c.manualUnread ? 1 : 0);
+      } else {
+        active.push(c);
+      }
+    }
+    return { activeConvs: active, archivedConvs: archived, archivedUnread: unread };
+  }, [filteredConversations]);
+
+  const hasAnyArchived = useMemo(
+    () => conversations.some((c) => Boolean(c.isArchived)),
+    [conversations]
+  );
+
+  useEffect(() => {
+    if (!hasAnyArchived || (!qLower && archivedConvs.length === 0)) {
+      setShowArchived(false);
+    }
+  }, [hasAnyArchived, qLower, archivedConvs.length]);
+
   const filteredPeers = useMemo(() => {
     const list = peers.filter((p) => p.uuid !== identity?.uuid);
     if (!qLower) return list;
@@ -1446,6 +1645,135 @@ export default function ChatWorkspace({
 
   const BackChevron = isRtl ? ArrowRight : ArrowLeft;
   const BreadcrumbArrow = isRtl ? ChevronLeft : ChevronRight;
+
+  const renderConversationRow = (conv, { showArchivedBadge = false } = {}) => {
+    const isActive = conv.id === activeChatId;
+    const title = getConversationTitle(conv, t);
+    const livePeer =
+      conv.type === 'dm' && conv.peer
+        ? peers.find((p) => p.uuid === conv.peer.uuid) || conv.peer
+        : null;
+    const isOnline = livePeer?.status === 'online';
+    const convTyping = Object.values(typingMap[conv.id] || {});
+    const previewText =
+      convTyping.length > 0
+        ? t('chatTyping')
+        : getMessagePreviewText(conv.lastMessage, t);
+
+    return (
+      <div
+        key={conv.id}
+        className="relative group"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openChatContextMenu(e, conv);
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => handleSelectConversation(conv.id)}
+          className={`w-full px-3.5 py-3 flex items-center gap-3 text-start transition ${
+            isActive
+              ? 'bg-indigo-50/90 dark:bg-indigo-500/15'
+              : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+          }`}
+        >
+          <div className="relative shrink-0">
+            {conv.type === 'group' ? (
+              <div className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-sm">
+                <Users className="w-5 h-5" strokeWidth={1.5} />
+              </div>
+            ) : (
+              <UserAvatar
+                name={title}
+                avatarData={conv.avatar_data}
+                size="md"
+              />
+            )}
+            {conv.type === 'dm' && (
+              <span
+                className={`absolute bottom-0 end-0 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-slate-900 ${
+                  isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                }`}
+              />
+            )}
+          </div>
+
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900 dark:text-white truncate flex items-center gap-1 min-w-0">
+                <span className="truncate">{title}</span>
+                {conv.type === 'dm' && (
+                  <DeviceTypeBadge
+                    deviceType={livePeer?.device_type || conv.peer?.device_type}
+                    t={t}
+                  />
+                )}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-400 shrink-0">
+                {conv.isPinned && !conv.isArchived && (
+                  <Pin
+                    className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0"
+                    strokeWidth={1.75}
+                  />
+                )}
+                <span>
+                  {formatMessageTime(
+                    conv.lastMessage?.created_at || conv.updated_at,
+                    lang
+                  )}
+                </span>
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 mt-0.5 group-hover:pe-6 transition-[padding]">
+              <span
+                className={`text-[11px] truncate ${
+                  convTyping.length > 0
+                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {previewText ||
+                  (conv.type === 'group'
+                    ? t('chatMembersCount', {
+                        count: conv.members?.length || 0
+                      })
+                    : '')}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {showArchivedBadge && conv.isArchived && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-[9px] font-semibold text-slate-500 dark:text-slate-400">
+                    {t('chatArchivedBadge', 'Archived')}
+                  </span>
+                )}
+                {conv.unreadCount > 0 ? (
+                  <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                    {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
+                  </span>
+                ) : conv.manualUnread ? (
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openChatContextMenu(e, conv);
+          }}
+          title={t('chatMoreOptions', 'Chat options')}
+          aria-label={t('chatMoreOptions', 'Chat options')}
+          className="absolute bottom-2 end-2 z-10 w-6 h-6 rounded-full flex items-center justify-center bg-white/95 dark:bg-slate-800/95 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700/80 shadow-sm opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+        >
+          <ChevronDown className="w-3.5 h-3.5" strokeWidth={2} />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="flex-1 min-w-0 h-full flex bg-slate-50 dark:bg-slate-950 overflow-hidden relative">
@@ -1547,105 +1875,99 @@ export default function ChatWorkspace({
 
           {/* Conversations List */}
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100/80 dark:divide-slate-800/50">
-            {filteredConversations.length === 0 ? (
-              <div className="p-6 text-center space-y-2">
-                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  {t('chatNoConversations')}
-                </p>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  {t('chatStartPrompt')}
-                </p>
-              </div>
-            ) : (
-              filteredConversations.map((conv) => {
-                const isActive = conv.id === activeChatId;
-                const title = getConversationTitle(conv, t);
-                const livePeer =
-                  conv.type === 'dm' && conv.peer
-                    ? peers.find((p) => p.uuid === conv.peer.uuid) || conv.peer
-                    : null;
-                const isOnline = livePeer?.status === 'online';
-                const convTyping = Object.values(typingMap[conv.id] || {});
-                const previewText =
-                  convTyping.length > 0
-                    ? t('chatTyping')
-                    : getMessagePreviewText(conv.lastMessage, t);
-
-                return (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => handleSelectConversation(conv.id)}
-                    className={`w-full px-3.5 py-3 flex items-center gap-3 text-start transition ${
-                      isActive
-                        ? 'bg-indigo-50/90 dark:bg-indigo-500/15'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <div className="relative shrink-0">
-                      {conv.type === 'group' ? (
-                        <div className="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-sm">
-                          <Users className="w-5 h-5" strokeWidth={1.5} />
-                        </div>
-                      ) : (
-                        <UserAvatar
-                          name={title}
-                          avatarData={conv.avatar_data}
-                          size="md"
-                        />
-                      )}
-                      {conv.type === 'dm' && (
-                        <span
-                          className={`absolute bottom-0 end-0 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-slate-900 ${
-                            isOnline ? 'bg-emerald-500' : 'bg-slate-400'
-                          }`}
-                        />
-                      )}
+            {qLower ? (
+              filteredConversations.length === 0 ? (
+                <div className="p-6 text-center space-y-2">
+                  <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    {t('chatNoConversations')}
+                  </p>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    {t('chatStartPrompt')}
+                  </p>
+                </div>
+              ) : (
+                filteredConversations.map((conv) =>
+                  renderConversationRow(conv, { showArchivedBadge: true })
+                )
+              )
+            ) : showArchived ? (
+              <>
+                <div className="px-3.5 py-2.5 bg-slate-50/95 dark:bg-slate-800/60 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 sticky top-0 z-10">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowArchived(false)}
+                      className="p-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 transition shrink-0"
+                      title={t('back')}
+                      aria-label={t('back')}
+                    >
+                      <BackChevron className="w-4 h-4" strokeWidth={1.75} />
+                    </button>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Archive
+                        className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+                        strokeWidth={1.75}
+                      />
+                      <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                        {t('chatArchivedTitle', 'Archived Chats')}
+                      </span>
                     </div>
-
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate flex items-center gap-1 min-w-0">
-                          <span className="truncate">{title}</span>
-                          {conv.type === 'dm' && (
-                            <DeviceTypeBadge
-                              deviceType={livePeer?.device_type || conv.peer?.device_type}
-                              t={t}
-                            />
-                          )}
-                        </span>
-                        <span className="text-[10px] text-slate-400 shrink-0">
-                          {formatMessageTime(
-                            conv.lastMessage?.created_at || conv.updated_at,
-                            lang
-                          )}
-                        </span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-700 text-[10px] font-bold text-slate-600 dark:text-slate-300 shrink-0">
+                    {archivedConvs.length}
+                  </span>
+                </div>
+                {archivedConvs.length === 0 ? (
+                  <div className="p-6 text-center">
+                    <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      {t('chatNoArchived', 'No archived chats')}
+                    </p>
+                  </div>
+                ) : (
+                  archivedConvs.map((conv) => renderConversationRow(conv))
+                )}
+              </>
+            ) : (
+              <>
+                {archivedConvs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowArchived(true)}
+                    className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-start hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <Archive className="w-4 h-4" strokeWidth={1.75} />
                       </div>
-                      <div className="flex items-center justify-between gap-2 mt-0.5">
-                        <span
-                          className={`text-[11px] truncate ${
-                            convTyping.length > 0
-                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                              : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
-                          {previewText ||
-                            (conv.type === 'group'
-                              ? t('chatMembersCount', {
-                                  count: conv.members?.length || 0
-                                })
-                              : '')}
+                      <span className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
+                        {t('chatArchivedLabel', 'Archived')}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {archivedUnread > 0 && (
+                        <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold flex items-center justify-center">
+                          {archivedUnread > 99 ? '99+' : archivedUnread}
                         </span>
-                        {conv.unreadCount > 0 && (
-                          <span className="min-w-[18px] h-[18px] px-1.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
-                            {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
-                          </span>
-                        )}
-                      </div>
+                      )}
+                      <span className="text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+                        {archivedConvs.length}
+                      </span>
                     </div>
                   </button>
-                );
-              })
+                )}
+                {activeConvs.length === 0 ? (
+                  <div className="p-6 text-center space-y-2">
+                    <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      {t('chatNoConversations')}
+                    </p>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {t('chatStartPrompt')}
+                    </p>
+                  </div>
+                ) : (
+                  activeConvs.map((conv) => renderConversationRow(conv))
+                )}
+              </>
             )}
           </div>
         </aside>
@@ -3122,6 +3444,398 @@ export default function ChatWorkspace({
                 <span>{t('chatDelete')}</span>
               </button>
             )}
+          </div>
+        );
+      })()}
+
+      {/* FLOATING CONVERSATION CONTEXT MENU (Right-Click or Hover Chevron) */}
+      {chatCtxMenu?.conv && (() => {
+        const ctxConv =
+          conversations.find((c) => c.id === chatCtxMenu.conv.id) || chatCtxMenu.conv;
+        const isUnreadNow =
+          Number(ctxConv.unreadCount || 0) > 0 || Boolean(ctxConv.manualUnread);
+        return (
+          <div
+            ref={chatCtxMenuRef}
+            role="menu"
+            style={{ left: `${chatCtxMenu.x}px`, top: `${chatCtxMenu.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 wm-animate-in"
+          >
+            {/* 1. Pin / Unpin (only when not archived) */}
+            {!ctxConv.isArchived && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => handleTogglePinChat(ctxConv)}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-start"
+              >
+                {ctxConv.isPinned ? (
+                  <PinOff className="w-3.5 h-3.5 text-amber-500 shrink-0" strokeWidth={1.75} />
+                ) : (
+                  <Pin className="w-3.5 h-3.5 text-indigo-500 shrink-0" strokeWidth={1.75} />
+                )}
+                <span>
+                  {ctxConv.isPinned
+                    ? t('chatUnpin', 'Unpin chat')
+                    : t('chatPin', 'Pin chat')}
+                </span>
+              </button>
+            )}
+
+            {/* 2. Archive / Unarchive */}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleToggleArchiveChat(ctxConv)}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-start"
+            >
+              {ctxConv.isArchived ? (
+                <ArchiveRestore className="w-3.5 h-3.5 text-emerald-500 shrink-0" strokeWidth={1.75} />
+              ) : (
+                <Archive className="w-3.5 h-3.5 text-emerald-500 shrink-0" strokeWidth={1.75} />
+              )}
+              <span>
+                {ctxConv.isArchived
+                  ? t('chatUnarchive', 'Unarchive chat')
+                  : t('chatArchive', 'Archive chat')}
+              </span>
+            </button>
+
+            {/* 3. Mark as Read / Mark as Unread */}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => handleToggleUnreadChat(ctxConv)}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-start"
+            >
+              {isUnreadNow ? (
+                <MailOpen className="w-3.5 h-3.5 text-sky-500 shrink-0" strokeWidth={1.75} />
+              ) : (
+                <Mail className="w-3.5 h-3.5 text-sky-500 shrink-0" strokeWidth={1.75} />
+              )}
+              <span>
+                {isUnreadNow
+                  ? t('chatMarkRead', 'Mark as read')
+                  : t('chatMarkUnread', 'Mark as unread')}
+              </span>
+            </button>
+
+            {/* 4. Chat Info */}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setChatCtxMenu(null);
+                setChatInfoModal(ctxConv);
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-start"
+            >
+              <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0" strokeWidth={1.75} />
+              <span>{t('chatInfo', 'Chat info')}</span>
+            </button>
+
+            {/* 5. Divider */}
+            <div className="my-1 border-t border-slate-200/80 dark:border-slate-800" />
+
+            {/* 6. Clear Messages */}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setChatCtxMenu(null);
+                setChatConfirmModal({ kind: 'clear', conv: ctxConv });
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-start"
+            >
+              <Eraser className="w-3.5 h-3.5 text-amber-500 shrink-0" strokeWidth={1.75} />
+              <span>{t('chatClearMessages', 'Clear messages')}</span>
+            </button>
+
+            {/* 7. Delete Chat */}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setChatCtxMenu(null);
+                setChatConfirmModal({ kind: 'delete', conv: ctxConv });
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition text-start"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{t('chatDeleteConversation', 'Delete chat')}</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: Clear Messages / Delete Chat Confirmation */}
+      {chatConfirmModal?.conv && (() => {
+        const isDelete = chatConfirmModal.kind === 'delete';
+        const confirmTitle = getConversationTitle(chatConfirmModal.conv, t);
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 wm-glass p-4">
+            <div className="wm-animate-in w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                      isDelete
+                        ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                        : 'bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {isDelete ? (
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                    ) : (
+                      <Eraser className="w-4 h-4" strokeWidth={1.75} />
+                    )}
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      {isDelete
+                        ? t('chatDeleteConfirmTitle', 'Delete chat?')
+                        : t('chatClearConfirmTitle', 'Clear messages?')}
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate max-w-[280px]">
+                      {confirmTitle}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={chatActionBusy}
+                  onClick={() => setChatConfirmModal(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600"
+                >
+                  <X className="w-4 h-4" strokeWidth={1.5} />
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                {isDelete
+                  ? t('chatDeleteConfirmDesc', { name: confirmTitle, title: confirmTitle })
+                  : t('chatClearConfirmDesc', { name: confirmTitle, title: confirmTitle })}
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={chatActionBusy}
+                  onClick={() => setChatConfirmModal(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={chatActionBusy}
+                  onClick={handleConfirmChatModal}
+                  className={`px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-sm transition disabled:opacity-60 ${
+                    isDelete
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  {chatActionBusy
+                    ? t('loading')
+                    : isDelete
+                      ? t('chatDeleteConversation', 'Delete chat')
+                      : t('chatClearMessages', 'Clear messages')}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: Chat Info */}
+      {chatInfoModal && (() => {
+        const infoConv =
+          conversations.find((c) => c.id === chatInfoModal.id) || chatInfoModal;
+        const infoTitle = getConversationTitle(infoConv, t);
+        const isGroup = infoConv.type === 'group';
+        const infoPeer =
+          !isGroup && infoConv.peer
+            ? peers.find((p) => p.uuid === infoConv.peer.uuid) || infoConv.peer
+            : null;
+        const rawMembers = Array.isArray(infoConv.members) ? infoConv.members : [];
+        const resolvedMembers = rawMembers.map((m) => {
+          const mUuid = typeof m === 'string' ? m : m?.uuid || m?.peer_uuid;
+          const live = mUuid ? peers.find((p) => p.uuid === mUuid) : null;
+          if (typeof m === 'string') {
+            return live || (mUuid === identity?.uuid ? identity : { uuid: mUuid, display_name: mUuid });
+          }
+          return live ? { ...m, ...live } : m;
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 wm-glass p-4">
+            <div className="wm-animate-in w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Info className="w-4 h-4 text-indigo-500" strokeWidth={1.75} />
+                  <span>{t('chatInfoTitle', 'Chat info')}</span>
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setChatInfoModal(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600"
+                >
+                  <X className="w-4 h-4" strokeWidth={1.5} />
+                </button>
+              </div>
+
+              {/* Avatar & Title Header */}
+              <div className="flex items-center gap-3.5 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-800">
+                <div className="relative shrink-0">
+                  {isGroup ? (
+                    <div className="w-12 h-12 rounded-full bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-sm">
+                      <Users className="w-6 h-6" strokeWidth={1.5} />
+                    </div>
+                  ) : (
+                    <UserAvatar
+                      name={infoTitle}
+                      avatarData={infoConv.avatar_data}
+                      size="lg"
+                    />
+                  )}
+                  {!isGroup && (
+                    <span
+                      className={`absolute bottom-0 end-0 w-3 h-3 rounded-full ring-2 ring-white dark:ring-slate-900 ${
+                        infoPeer?.status === 'online' ? 'bg-emerald-500' : 'bg-slate-400'
+                      }`}
+                    />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-bold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                    <span className="truncate">{infoTitle}</span>
+                    {!isGroup && (
+                      <DeviceTypeBadge deviceType={infoPeer?.device_type} t={t} />
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {isGroup
+                      ? t('chatMembersCount', { count: resolvedMembers.length })
+                      : infoPeer?.status === 'online'
+                        ? t('online')
+                        : formatLastSeen(infoPeer?.last_seen, t, lang)}
+                  </div>
+                </div>
+              </div>
+
+              {/* DM Details or Group Members */}
+              {!isGroup ? (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {t('chatInfoDirectDetails', 'Direct chat details')}
+                  </div>
+                  <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                    <div className="px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {t('chatInfoDeviceType', 'Device type')}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                        <DeviceTypeBadge deviceType={infoPeer?.device_type} t={t} />
+                        <span>
+                          {t(infoPeer?.device_type === 'mobile' ? 'deviceMobile' : 'deviceDesktop')}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {t('chatInfoStatus', 'Status')}
+                      </span>
+                      <span
+                        className={`font-semibold ${
+                          infoPeer?.status === 'online'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {infoPeer?.status === 'online'
+                          ? t('online')
+                          : formatLastSeen(infoPeer?.last_seen, t, lang)}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">IP</span>
+                      <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                        {infoPeer?.ip || '—'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">UUID</span>
+                      <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate max-w-[230px]">
+                        {infoPeer?.uuid || '—'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <span>{t('chatInfoGroupMembers', 'Group members')}</span>
+                    <span>{resolvedMembers.length}</span>
+                  </div>
+                  <div className="max-h-56 overflow-y-auto space-y-1.5 rounded-xl border border-slate-200/80 dark:border-slate-800 p-2">
+                    {resolvedMembers.map((member) => {
+                      const memberUuid = member?.uuid || member?.peer_uuid;
+                      const isSelf = memberUuid && memberUuid === identity?.uuid;
+                      const memberOnline = isSelf || member?.status === 'online';
+                      const memberName = member?.display_name || member?.name || t('unknown');
+                      return (
+                        <div
+                          key={memberUuid || memberName}
+                          className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                        >
+                          <div className="relative shrink-0">
+                            <UserAvatar
+                              name={memberName}
+                              avatarData={member?.avatar_data || member?.avatar}
+                              size="sm"
+                            />
+                            <span
+                              className={`absolute bottom-0 end-0 w-2 h-2 rounded-full ring-2 ring-white dark:ring-slate-900 ${
+                                memberOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                              }`}
+                            />
+                          </div>
+                          <span className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate flex-1 flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">{memberName}</span>
+                            <DeviceTypeBadge deviceType={member?.device_type} t={t} />
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {infoConv.id !== activeChatId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSelectConversation(infoConv.id);
+                      setChatInfoModal(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>{t('open', 'Open')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setChatInfoModal(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+                >
+                  {t('close', 'Close')}
+                </button>
+              </div>
+            </div>
           </div>
         );
       })()}

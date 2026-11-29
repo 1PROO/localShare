@@ -987,6 +987,103 @@ class MobileServer extends EventEmitter {
       }
     });
 
+    app.post('/api/conversations/:id/pin', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        if (!this.db.isConversationMember(req.params.id, actorUuid)) {
+          return res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'Not a member' });
+        }
+        const state = this.db.setConversationPinned(
+          req.params.id,
+          actorUuid,
+          Boolean(req.body?.isPinned)
+        );
+        this._broadcastWs('conversations:changed', {
+          conversationId: req.params.id,
+          memberUuids: [actorUuid]
+        });
+        res.json({ ok: true, state });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
+    });
+
+    app.post('/api/conversations/:id/archive', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        if (!this.db.isConversationMember(req.params.id, actorUuid)) {
+          return res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'Not a member' });
+        }
+        const state = this.db.setConversationArchived(
+          req.params.id,
+          actorUuid,
+          Boolean(req.body?.isArchived)
+        );
+        this._broadcastWs('conversations:changed', {
+          conversationId: req.params.id,
+          memberUuids: [actorUuid]
+        });
+        res.json({ ok: true, state });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
+    });
+
+    app.post('/api/conversations/:id/unread', async (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        if (!this.db.isConversationMember(req.params.id, actorUuid)) {
+          return res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'Not a member' });
+        }
+        const isUnread = Boolean(req.body?.isUnread);
+        if (!isUnread && typeof this.meshNetwork?.markConversationRead === 'function') {
+          await this.meshNetwork.markConversationRead(req.params.id, actorUuid);
+        }
+        const state = this.db.setConversationManualUnread(req.params.id, actorUuid, isUnread);
+        this._broadcastWs('conversations:changed', {
+          conversationId: req.params.id,
+          memberUuids: [actorUuid]
+        });
+        res.json({ ok: true, state });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
+    });
+
+    app.post('/api/conversations/:id/clear', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        if (!this.db.isConversationMember(req.params.id, actorUuid)) {
+          return res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'Not a member' });
+        }
+        const state = this.db.clearConversationForUser(req.params.id, actorUuid);
+        this._broadcastWs('conversations:changed', {
+          conversationId: req.params.id,
+          memberUuids: [actorUuid]
+        });
+        res.json({ ok: true, state });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
+    });
+
+    app.delete('/api/conversations/:id', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        if (!this.db.isConversationMember(req.params.id, actorUuid)) {
+          return res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'Not a member' });
+        }
+        const state = this.db.deleteConversationForUser(req.params.id, actorUuid);
+        this._broadcastWs('conversations:changed', {
+          conversationId: req.params.id,
+          memberUuids: [actorUuid]
+        });
+        res.json({ ok: true, state });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
+    });
+
     app.post('/api/conversations/:id/typing', (req, res) => {
       try {
         const actorUuid = req.session.uuid;

@@ -45,6 +45,15 @@ const api = {
   importInstallerExe: () => ipcRenderer.invoke('app:importInstallerExe'),
   removeOfflinePeer: (uuid) => ipcRenderer.invoke('app:removeOfflinePeer', uuid),
 
+  // Desktop Multi-Account Auth
+  desktopGetAccounts: () => ipcRenderer.invoke('desktop:getAccounts'),
+  desktopLogin: (uuid, pin) => ipcRenderer.invoke('desktop:login', uuid, pin),
+  desktopRegister: (payload, opts) => ipcRenderer.invoke('desktop:register', payload, opts),
+  desktopActivateRegistered: (uuid) => ipcRenderer.invoke('desktop:activateRegistered', uuid),
+  desktopGetRecoveryInfo: (uuid) => ipcRenderer.invoke('desktop:getRecoveryInfo', uuid),
+  desktopRecoverPin: (payload) => ipcRenderer.invoke('desktop:recoverPin', payload),
+  desktopLogout: () => ipcRenderer.invoke('desktop:logout'),
+
   // Chat & Direct Attachments
   ensureDm: (peerUuid) => ipcRenderer.invoke('chat:ensureDm', peerUuid),
   createGroup: (payload) => ipcRenderer.invoke('chat:createGroup', payload),
@@ -55,6 +64,11 @@ const api = {
   toggleReaction: (id, emoji) => ipcRenderer.invoke('chat:toggleReaction', id, emoji),
   sendTyping: (convId, isTyping) => ipcRenderer.invoke('chat:sendTyping', convId, isTyping),
   markRead: (convId) => ipcRenderer.invoke('chat:markRead', convId),
+  chatPin: (convId, isPinned) => ipcRenderer.invoke('chat:setPinned', convId, isPinned),
+  chatArchive: (convId, isArchived) => ipcRenderer.invoke('chat:setArchived', convId, isArchived),
+  chatMarkUnread: (convId, isUnread) => ipcRenderer.invoke('chat:setUnread', convId, isUnread),
+  chatClear: (convId) => ipcRenderer.invoke('chat:clear', convId),
+  chatDelete: (convId) => ipcRenderer.invoke('chat:deleteConversation', convId),
   pickAndSendChatFiles: (convId, caption, replyToId) =>
     ipcRenderer.invoke('chat:pickAndSendChatFiles', convId, caption, replyToId),
   sendDroppedOsPathsToChat: (convId, osPaths, caption, replyToId) =>

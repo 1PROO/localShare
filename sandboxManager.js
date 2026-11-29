@@ -422,6 +422,15 @@ class SandboxManager extends EventEmitter {
     return { conflictRelPath: candidateRel, conflictName: candidateName };
   }
 
+  _resolveActorDisplayName(actorUuid) {
+    const identity = this.db.getIdentity();
+    if (!actorUuid || (identity && actorUuid === identity.uuid)) {
+      return identity?.display_name || 'User';
+    }
+    const peer = typeof this.db.getPeer === 'function' ? this.db.getPeer(actorUuid) : null;
+    return peer?.display_name || peer?.name || 'User';
+  }
+
   async _upsertAndBroadcastFile(relPath, { sha256, size, actorUuid, existingNode = null }) {
     const normRel = normalizeRelPath(relPath);
     const now = Date.now();
@@ -429,10 +438,9 @@ class SandboxManager extends EventEmitter {
     const parentPath = getParentRelPath(normRel);
     const mime = guessMime(name);
     const existing = existingNode || this.db.getVaultNode(normRel);
-    const identity = this.db.getIdentity();
     const ownerName = existing
       ? existing.owner_name
-      : (identity && identity.uuid === actorUuid ? identity.display_name : '');
+      : this._resolveActorDisplayName(actorUuid);
 
     const nodeData = {
       rel_path: normRel,
@@ -486,10 +494,9 @@ class SandboxManager extends EventEmitter {
     }
     fs.mkdirSync(dirTarget, { recursive: true });
 
-    const identity = this.db.getIdentity();
     const ownerName = existing
       ? existing.owner_name
-      : (identity && identity.uuid === actorUuid ? identity.display_name : '');
+      : this._resolveActorDisplayName(actorUuid);
 
     const nodeData = {
       rel_path: normRel,
@@ -559,7 +566,7 @@ class SandboxManager extends EventEmitter {
 
         const actor = this.db.getIdentity();
         const actorUuid = session.actorUuid || actor?.uuid || '';
-        const displayName = actor?.display_name || 'User';
+        const displayName = this._resolveActorDisplayName(actorUuid);
 
         if (currentVaultSha === session.baseSha256) {
           const writeRes = await this._atomicWriteFileToVault(session.tempFile, session.relPath);
@@ -866,12 +873,11 @@ class SandboxManager extends EventEmitter {
     }
 
     if (typeof this.db.addAuditLog === 'function') {
-      const identity = this.db.getIdentity();
       this.db.addAuditLog({
         id: crypto.randomUUID(),
         eventType: 'VAULT_EXPORT_COPY',
         actorUuid: actor,
-        actorName: identity?.display_name || 'User',
+        actorName: this._resolveActorDisplayName(actor),
         targetPath: rel,
         details: JSON.stringify({ isDir: stat.isDirectory() }),
         createdAt: Date.now()

@@ -13,6 +13,7 @@ const { TwinSyncDatabase } = require('../database');
 const { MeshNetwork, parseManualPeerEntry } = require('../meshNetwork');
 const { SandboxManager } = require('../sandboxManager');
 const { MobileServer, classifyAdapter } = require('../mobileServer');
+const { sanitizeIdentityForDesktop } = require('../main');
 const {
   checkWindowsNetworkHealth,
   findCachedInstaller,
@@ -2293,6 +2294,379 @@ async function runTests() {
       assert.strictEqual(matchedSet.has('TwinSync Pro Mesh TCP 41235'), true);
       assert.strictEqual(matchedSet.has('TwinSync Pro Portal TCP 41236'), false, 'Inactive rule must NOT match');
       assert.strictEqual(matchedSet.has('TwinSync Pro Discovery UDP 41234'), false, 'Block or Dir=Out must NOT match');
+    });
+
+    // -------------------------------------------------------------------------
+    // 24. Per-User Chat Actions (Pin, Archive, Unread, Clear, Delete, REST + 403, No Mute)
+    // -------------------------------------------------------------------------
+    await runStep('24. Per-User Chat Actions (Pin, Archive, Unread, Clear, Delete, REST & No Mute)', async () => {
+      const peerC = dbA.createStandalonePeer({
+        name: 'Charlie Mobile',
+        pinHash: 'stubhashC',
+        securityQuestion: 'City?',
+        securityAnswerHash: 'stubansC',
+        recoveryCodeHash: 'stubreccC',
+        gatewayUuid: idA.uuid,
+      });
+      const peerD = dbA.createStandalonePeer({
+        name: 'Dana Mobile',
+        pinHash: 'stubhashD',
+        securityQuestion: 'Color?',
+        securityAnswerHash: 'stubansD',
+        recoveryCodeHash: 'stubreccD',
+        gatewayUuid: idA.uuid,
+      });
+
+      const dmAC = dbA.ensureDmConversation(idA.uuid, peerC.uuid);
+      const dmAD = dbA.ensureDmConversation(idA.uuid, peerD.uuid);
+      const grpACD = dbA.createGroup({
+        name: 'Test 24 Group',
+        memberUuids: [idA.uuid, peerC.uuid, peerD.uuid],
+        creatorUuid: idA.uuid,
+      });
+
+      // Ensure predictable updated_at ordering before pinning
+      const baseTs = Date.now() + 10000;
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: dmAC.id,
+        sender_uuid: peerC.uuid,
+        sender_name: peerC.display_name,
+        body: 'Msg from Charlie',
+        created_at: baseTs + 100,
+      });
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: dmAD.id,
+        sender_uuid: peerD.uuid,
+        sender_name: peerD.display_name,
+        body: 'Msg from Dana',
+        created_at: baseTs + 200,
+      });
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: grpACD.id,
+        sender_uuid: idA.uuid,
+        sender_name: 'Alice',
+        body: 'Msg in group',
+        created_at: baseTs + 300,
+      });
+
+      // 1. Pin/Unpin sorting (most recently pinned first, pinned above unpinned)
+      dbA.setConversationPinned(dmAC.id, idA.uuid, true);
+      await sleep(15);
+      dbA.setConversationPinned(dmAD.id, idA.uuid, true);
+
+      let listA = dbA.getConversations(idA.uuid);
+      const idxAD = listA.findIndex((c) => c.id === dmAD.id);
+      const idxAC = listA.findIndex((c) => c.id === dmAC.id);
+      const idxGrp = listA.findIndex((c) => c.id === grpACD.id);
+      assert.strictEqual(idxAD, 0, 'Most recently pinned chat must appear first');
+      assert.strictEqual(idxAC, 1, 'Earlier pinned chat must appear second');
+      assert(idxGrp > idxAC, 'Unpinned chat must appear below pinned chats');
+      assert.strictEqual(listA[idxAD].isPinned, true);
+      assert.strictEqual(listA[idxAC].isPinned, true);
+      assert.strictEqual(listA[idxGrp].isPinned, false);
+
+      // 2. Archive/Unarchive: archiving unpins; pinning unarchives; archived flag exposed
+      const archRes = dbA.setConversationArchived(dmAD.id, idA.uuid, true);
+      assert.strictEqual(archRes.isArchived, true);
+      assert.strictEqual(archRes.isPinned, false, 'Archiving must unpin the conversation');
+      assert.strictEqual(archRes.pinnedAt, 0);
+
+      listA = dbA.getConversations(idA.uuid);
+      const dmADArchived = listA.find((c) => c.id === dmAD.id);
+      assert.strictEqual(dmADArchived.isArchived, true);
+      assert.strictEqual(dmADArchived.isPinned, false);
+
+      const repinRes = dbA.setConversationPinned(dmAD.id, idA.uuid, true);
+      assert.strictEqual(repinRes.isPinned, true);
+      assert.strictEqual(repinRes.isArchived, false, 'Pinning must unarchive the conversation');
+
+      // Cleanup pin state
+      dbA.setConversationPinned(dmAC.id, idA.uuid, false);
+      dbA.setConversationPinned(dmAD.id, idA.uuid, false);
+
+      // 3. Mark Unread/Read (manualUnread flag cleared automatically on markConversationRead)
+      dbA.setConversationManualUnread(dmAC.id, idA.uuid, true);
+      let convAC = dbA.getConversations(idA.uuid).find((c) => c.id === dmAC.id);
+      assert.strictEqual(convAC.manualUnread, true);
+
+      dbA.markConversationRead(dmAC.id, idA.uuid);
+      convAC = dbA.getConversations(idA.uuid).find((c) => c.id === dmAC.id);
+      assert.strictEqual(convAC.manualUnread, false, 'markConversationRead must clear manualUnread');
+
+      // 4. Clear Messages (hides older messages for that user ONLY while preserving peer's messages)
+      const clearState = dbA.clearConversationForUser(dmAC.id, idA.uuid);
+      assert(clearState.clearedBeforeTs > 0, 'clearedBeforeTs must be recorded');
+
+      const msgsForA = dbA.getMessages(dmAC.id, { actorUuid: idA.uuid });
+      assert.strictEqual(msgsForA.length, 0, 'Cleared chat must hide older messages for actor');
+      convAC = dbA.getConversations(idA.uuid).find((c) => c.id === dmAC.id);
+      assert.strictEqual(convAC.lastMessage, null, 'lastMessage must be null after clear for actor');
+
+      const msgsForCharlie = dbA.getMessages(dmAC.id, { actorUuid: peerC.uuid });
+      assert(msgsForCharlie.length >= 1, 'Peer messages must remain untouched after actor clears');
+      const convACForCharlie = dbA.getConversations(peerC.uuid).find((c) => c.id === dmAC.id);
+      assert(convACForCharlie && convACForCharlie.lastMessage, 'Peer lastMessage must remain intact');
+
+      // 5. Delete Chat (hides chat & older messages, stays hidden on <= cleared_before_ts, resurrects on > cleared_before_ts or ensureDmConversation)
+      const delState = dbA.deleteConversationForUser(dmAC.id, idA.uuid);
+      assert.strictEqual(delState.isDeleted, true);
+      assert.strictEqual(
+        dbA.getConversations(idA.uuid).some((c) => c.id === dmAC.id),
+        false,
+        'Deleted chat must be hidden for actor'
+      );
+      assert.strictEqual(
+        dbA.getConversations(peerC.uuid).some((c) => c.id === dmAC.id),
+        true,
+        'Deleted chat must remain visible for peer'
+      );
+
+      // Older delta-synced messages (created_at <= cleared_before_ts) must NOT resurrect deleted chat
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: dmAC.id,
+        sender_uuid: peerC.uuid,
+        sender_name: peerC.display_name,
+        body: 'Old delta sync before cutoff',
+        created_at: delState.clearedBeforeTs - 500,
+      });
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: dmAC.id,
+        sender_uuid: peerC.uuid,
+        sender_name: peerC.display_name,
+        body: 'Old delta sync exact boundary',
+        created_at: delState.clearedBeforeTs,
+      });
+      assert.strictEqual(
+        dbA.getConversations(idA.uuid).some((c) => c.id === dmAC.id),
+        false,
+        'Older delta-synced messages must NOT resurrect deleted chat'
+      );
+
+      // Genuinely new message (created_at > cleared_before_ts) MUST resurrect chat
+      dbA.saveMessage({
+        id: crypto.randomUUID(),
+        conversation_id: dmAC.id,
+        sender_uuid: peerC.uuid,
+        sender_name: peerC.display_name,
+        body: 'Fresh message after delete',
+        created_at: delState.clearedBeforeTs + 5000,
+      });
+      const resurrectedList = dbA.getConversations(idA.uuid);
+      const resurrectedConv = resurrectedList.find((c) => c.id === dmAC.id);
+      assert(resurrectedConv, 'Genuinely new message must resurrect deleted chat');
+      assert.strictEqual(resurrectedConv.lastMessage.body, 'Fresh message after delete');
+      const visibleAfterResurrect = dbA.getMessages(dmAC.id, { actorUuid: idA.uuid });
+      assert.strictEqual(visibleAfterResurrect.length, 1);
+      assert.strictEqual(visibleAfterResurrect[0].body, 'Fresh message after delete');
+
+      // Deleting again and calling ensureDmConversation must also resurrect
+      dbA.deleteConversationForUser(dmAC.id, idA.uuid);
+      assert.strictEqual(dbA.getConversations(idA.uuid).some((c) => c.id === dmAC.id), false);
+      dbA.ensureDmConversation(idA.uuid, peerC.uuid);
+      assert.strictEqual(
+        dbA.getConversations(idA.uuid).some((c) => c.id === dmAC.id),
+        true,
+        'ensureDmConversation must resurrect deleted DM for actor'
+      );
+
+      // 6. MobileServer REST endpoints + 403 FORBIDDEN guard for non-members
+      const tokA = mobileA.sessionToken;
+      const pinHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/pin`,
+        { token: tokA, body: { isPinned: true } }
+      );
+      assert.strictEqual(pinHttp.status, 200);
+      assert.strictEqual(pinHttp.data.state.isPinned, true);
+
+      const archHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/archive`,
+        { token: tokA, body: { isArchived: true } }
+      );
+      assert.strictEqual(archHttp.status, 200);
+      assert.strictEqual(archHttp.data.state.isArchived, true);
+      assert.strictEqual(archHttp.data.state.isPinned, false);
+
+      const unarchHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/archive`,
+        { token: tokA, body: { isArchived: false } }
+      );
+      assert.strictEqual(unarchHttp.status, 200);
+      assert.strictEqual(unarchHttp.data.state.isArchived, false);
+
+      const unreadHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/unread`,
+        { token: tokA, body: { isUnread: true } }
+      );
+      assert.strictEqual(unreadHttp.status, 200);
+      assert.strictEqual(unreadHttp.data.state.manualUnread, true);
+
+      const readHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/unread`,
+        { token: tokA, body: { isUnread: false } }
+      );
+      assert.strictEqual(readHttp.status, 200);
+      assert.strictEqual(readHttp.data.state.manualUnread, false);
+
+      const clearHttp = await httpRequest(
+        mobilePortA,
+        'POST',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}/clear`,
+        { token: tokA, body: {} }
+      );
+      assert.strictEqual(clearHttp.status, 200);
+      assert(clearHttp.data.state.clearedBeforeTs > 0);
+
+      const delHttp = await httpRequest(
+        mobilePortA,
+        'DELETE',
+        `/api/conversations/${encodeURIComponent(dmAD.id)}`,
+        { token: tokA }
+      );
+      assert.strictEqual(delHttp.status, 200);
+      assert.strictEqual(delHttp.data.state.isDeleted, true);
+
+      // Register an outsider portal user who is NOT a member of dmAC.id
+      const outsiderReg = await httpRequest(mobilePortA, 'POST', '/api/auth/register', {
+        body: {
+          name: 'Outsider User',
+          pin: '2468',
+          securityQuestion: 'Pet?',
+          securityAnswer: 'Rex',
+        },
+      });
+      assert.strictEqual(outsiderReg.status, 200);
+      const outsiderToken = outsiderReg.data.token;
+
+      for (const [method, endpoint, body] of [
+        ['POST', `/api/conversations/${encodeURIComponent(dmAC.id)}/pin`, { isPinned: true }],
+        ['POST', `/api/conversations/${encodeURIComponent(dmAC.id)}/archive`, { isArchived: true }],
+        ['POST', `/api/conversations/${encodeURIComponent(dmAC.id)}/unread`, { isUnread: true }],
+        ['POST', `/api/conversations/${encodeURIComponent(dmAC.id)}/clear`, {}],
+        ['DELETE', `/api/conversations/${encodeURIComponent(dmAC.id)}`, null],
+      ]) {
+        const forbiddenRes = await httpRequest(mobilePortA, method, endpoint, {
+          token: outsiderToken,
+          body,
+        });
+        assert.strictEqual(forbiddenRes.status, 403, `Expected 403 for non-member on ${method} ${endpoint}`);
+        assert.strictEqual(forbiddenRes.data.code, 'FORBIDDEN');
+      }
+
+      // 7. Static assertion: ZERO mute chat option in ChatWorkspace.jsx / database.js / mobileServer.js / src/mobile/app.js
+      const chatWorkspaceSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'ChatWorkspace.jsx'), 'utf8');
+      const dbSrc = fs.readFileSync(path.join(__dirname, '..', 'database.js'), 'utf8');
+      const mobileSrvSrc = fs.readFileSync(path.join(__dirname, '..', 'mobileServer.js'), 'utf8');
+      const mobileAppSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
+      const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+      const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
+
+      assert(!/\bmute\b/i.test(chatWorkspaceSrc), 'ChatWorkspace.jsx must have NO mute chat option');
+      assert(!/\bmute\b/i.test(dbSrc), 'database.js must have NO mute column or method');
+      assert(!/\bmute\b/i.test(mobileSrvSrc), 'mobileServer.js must have NO mute route');
+      assert(!/\bmute\b/i.test(preloadSrc), 'preload.js must have NO mute IPC');
+      assert(!/\bmute\b/i.test(webBridgeSrc), 'webBridge.js must have NO mute method');
+      assert(!/muteChat|isMuted|is_muted|\/mute\b/i.test(mobileAppSrc), 'src/mobile/app.js must have NO mute chat option');
+    });
+
+    // -------------------------------------------------------------------------
+    // 25. Desktop Toolbar Hiding, Multi-Account Switch/Isolation & Developer Credit
+    // -------------------------------------------------------------------------
+    await runStep('25. Desktop Toolbar Hiding, Multi-Account Isolation & Developer Credit', async () => {
+      // 1. Static assertions on main.js toolbar hiding
+      const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+      assert(mainSrc.includes('Menu.setApplicationMenu(null)'), 'main.js must call Menu.setApplicationMenu(null)');
+      assert(/autoHideMenuBar\s*:\s*true/.test(mainSrc), 'main.js BrowserWindow must set autoHideMenuBar: true');
+      assert(mainSrc.includes('setMenuBarVisibility(false)'), 'main.js must call setMenuBarVisibility(false)');
+      assert(mainSrc.includes('removeMenu()'), 'main.js must call removeMenu()');
+
+      // 2. sanitizeIdentityForDesktop master_recovery_key isolation
+      const hostRaw = dbA.getIdentity();
+      const hostSanitized = sanitizeIdentityForDesktop(hostRaw, { isHostAccount: true, hostUuid: hostRaw.uuid });
+      assert.strictEqual(hostSanitized.is_host_account, true);
+      assert.strictEqual(hostSanitized.master_recovery_key, hostRaw.master_recovery_key);
+      assert.strictEqual(hostSanitized.host_uuid, hostRaw.uuid);
+
+      const nonHostRaw = dbA.createStandalonePeer({
+        name: 'Roaming Test User',
+        pinHash: 'stubhashR',
+        securityQuestion: 'Pet?',
+        securityAnswerHash: 'stubansR',
+        recoveryCodeHash: 'stubrecR',
+        gatewayUuid: hostRaw.uuid,
+      });
+      const nonHostWithLeakAttempt = { ...nonHostRaw, master_recovery_key: 'LEAK-SHOULD-OMIT' };
+      const nonHostSanitized = sanitizeIdentityForDesktop(nonHostWithLeakAttempt, {
+        isHostAccount: false,
+        hostUuid: hostRaw.uuid,
+      });
+      assert.strictEqual(nonHostSanitized.is_host_account, false);
+      assert.strictEqual(nonHostSanitized.master_recovery_key, '', 'Non-host identity must NEVER expose master_recovery_key');
+      assert.strictEqual(nonHostSanitized.host_uuid, hostRaw.uuid);
+
+      // 3. main.js desktop:* IPC handlers & session isolation checks
+      for (const ch of [
+        'desktop:getAccounts',
+        'desktop:login',
+        'desktop:register',
+        'desktop:activateRegistered',
+        'desktop:getRecoveryInfo',
+        'desktop:recoverPin',
+        'desktop:logout',
+      ]) {
+        assert(mainSrc.includes(`'${ch}'`), `main.js must register IPC handler ${ch}`);
+      }
+      assert(mainSrc.includes('unlockedSet.clear()'), 'main.js must clear unlockedSet on account switch/logout');
+      assert(mainSrc.includes('sandboxManager.cleanupAll()'), 'main.js must cleanupAll sandbox sessions on switch/logout');
+
+      // 4. sandboxManager._resolveActorDisplayName resolves host and non-host actors
+      assert.strictEqual(typeof sandboxA._resolveActorDisplayName, 'function');
+      assert.strictEqual(sandboxA._resolveActorDisplayName(hostRaw.uuid), hostRaw.display_name);
+      assert.strictEqual(sandboxA._resolveActorDisplayName(nonHostRaw.uuid), 'Roaming Test User');
+
+      // 5. Developer Credit assertions across all 5 files
+      const i18nSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'i18n.js'), 'utf8');
+      const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'SettingsView.jsx'), 'utf8');
+      const webAuthSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'WebPortalAuth.jsx'), 'utf8');
+      const mobileHtmlSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'index.html'), 'utf8');
+      const mobileJsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
+
+      assert(
+        i18nSrc.includes('مستر أيمن أكرم') && i18nSrc.includes('Mr. Ayman Akram'),
+        'i18n.js must include Arabic and English developer credit'
+      );
+      assert(
+        settingsSrc.includes('developedByValue') && settingsSrc.includes('Mr. Ayman Akram'),
+        'SettingsView.jsx must render developer credit via developedByValue'
+      );
+      assert(
+        webAuthSrc.includes('developedByValue') && webAuthSrc.includes('Mr. Ayman Akram'),
+        'WebPortalAuth.jsx must render developer credit via developedByValue'
+      );
+      assert(
+        mobileHtmlSrc.includes('id="portal-dev-credit"'),
+        'src/mobile/index.html must contain #portal-dev-credit'
+      );
+      assert(
+        mobileJsSrc.includes('مستر أيمن أكرم') &&
+          mobileJsSrc.includes('Mr. Ayman Akram') &&
+          mobileJsSrc.includes('portal-dev-credit'),
+        'src/mobile/app.js must populate #portal-dev-credit with AR/EN developer credit'
+      );
     });
 
     console.log(`\nALL ${passed} INTEGRATION TEST SUITES PASSED (100%)!`);

@@ -550,6 +550,20 @@ class TwinSyncDatabase {
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_messages_privacy ON messages(conversation_id, sender_uuid, receiver_uuid, is_group);
+
+      CREATE TABLE IF NOT EXISTS conversation_user_state (
+        conversation_id TEXT NOT NULL,
+        user_uuid TEXT NOT NULL,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        pinned_at INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        manual_unread INTEGER NOT NULL DEFAULT 0,
+        cleared_before_ts INTEGER NOT NULL DEFAULT 0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (conversation_id, user_uuid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_conv_user_state_user ON conversation_user_state(user_uuid, is_deleted, is_archived);
     `);
   }
 
@@ -697,6 +711,20 @@ class TwinSyncDatabase {
         value TEXT,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS conversation_user_state (
+        conversation_id TEXT NOT NULL,
+        user_uuid TEXT NOT NULL,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        pinned_at INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        manual_unread INTEGER NOT NULL DEFAULT 0,
+        cleared_before_ts INTEGER NOT NULL DEFAULT 0,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (conversation_id, user_uuid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_conv_user_state_user ON conversation_user_state(user_uuid, is_deleted, is_archived);
     `);
   }
 
@@ -1231,7 +1259,14 @@ class TwinSyncDatabase {
     const [a, b] = [String(myUuid), String(peerUuid)].sort();
     const id = `dm:${a}:${b}`;
     const existing = this.getConversation(id);
-    if (existing) return existing;
+    if (existing) {
+      this.db.prepare(`
+        UPDATE conversation_user_state
+        SET is_deleted = 0, updated_at = MAX(updated_at, ?)
+        WHERE conversation_id = ? AND user_uuid = ? AND is_deleted = 1
+      `).run(Date.now(), id, String(myUuid));
+      return existing;
+    }
 
     const now = Date.now();
     const tx = this.db.transaction(() => {
@@ -1391,14 +1426,152 @@ class TwinSyncDatabase {
     return { ...conv, members };
   }
 
+  getConversationUserState(conversationId, userUuid) {
+    const convId = String(conversationId || '');
+    const uUuid = String(userUuid || '');
+    const row = (convId && uUuid)
+      ? this.db.prepare(
+          'SELECT * FROM conversation_user_state WHERE conversation_id = ? AND user_uuid = ?'
+        ).get(convId, uUuid)
+      : null;
+    return {
+      conversation_id: convId,
+      user_uuid: uUuid,
+      isPinned: Boolean(row?.is_pinned),
+      pinnedAt: Number(row?.pinned_at || 0),
+      isArchived: Boolean(row?.is_archived),
+      manualUnread: Boolean(row?.manual_unread),
+      clearedBeforeTs: Number(row?.cleared_before_ts || 0),
+      isDeleted: Boolean(row?.is_deleted),
+      updatedAt: Number(row?.updated_at || 0),
+    };
+  }
+
+  _upsertConversationUserState(conversationId, userUuid, patch = {}) {
+    const convId = String(conversationId || '');
+    const uUuid = String(userUuid || '');
+    if (!convId || !uUuid) throw new Error('conversationId and userUuid are required');
+
+    const existing = this.db.prepare(
+      'SELECT * FROM conversation_user_state WHERE conversation_id = ? AND user_uuid = ?'
+    ).get(convId, uUuid);
+    const now = Date.now();
+    const next = {
+      conversation_id: convId,
+      user_uuid: uUuid,
+      is_pinned: patch.is_pinned !== undefined ? (patch.is_pinned ? 1 : 0) : (existing ? existing.is_pinned : 0),
+      pinned_at: patch.pinned_at !== undefined ? Number(patch.pinned_at || 0) : (existing ? Number(existing.pinned_at || 0) : 0),
+      is_archived: patch.is_archived !== undefined ? (patch.is_archived ? 1 : 0) : (existing ? existing.is_archived : 0),
+      manual_unread: patch.manual_unread !== undefined ? (patch.manual_unread ? 1 : 0) : (existing ? existing.manual_unread : 0),
+      cleared_before_ts: patch.cleared_before_ts !== undefined ? Number(patch.cleared_before_ts || 0) : (existing ? Number(existing.cleared_before_ts || 0) : 0),
+      is_deleted: patch.is_deleted !== undefined ? (patch.is_deleted ? 1 : 0) : (existing ? existing.is_deleted : 0),
+      updated_at: patch.updated_at !== undefined ? Number(patch.updated_at || 0) : Math.max(now, Number(existing?.updated_at || 0)),
+    };
+
+    this.db.prepare(`
+      INSERT INTO conversation_user_state (
+        conversation_id, user_uuid, is_pinned, pinned_at, is_archived,
+        manual_unread, cleared_before_ts, is_deleted, updated_at
+      ) VALUES (
+        @conversation_id, @user_uuid, @is_pinned, @pinned_at, @is_archived,
+        @manual_unread, @cleared_before_ts, @is_deleted, @updated_at
+      )
+      ON CONFLICT(conversation_id, user_uuid) DO UPDATE SET
+        is_pinned = excluded.is_pinned,
+        pinned_at = excluded.pinned_at,
+        is_archived = excluded.is_archived,
+        manual_unread = excluded.manual_unread,
+        cleared_before_ts = excluded.cleared_before_ts,
+        is_deleted = excluded.is_deleted,
+        updated_at = excluded.updated_at
+    `).run(next);
+
+    return this.getConversationUserState(convId, uUuid);
+  }
+
+  setConversationPinned(conversationId, userUuid, isPinned) {
+    const pinned = Boolean(isPinned);
+    const patch = {
+      is_pinned: pinned ? 1 : 0,
+      pinned_at: pinned ? Date.now() : 0,
+    };
+    if (pinned) {
+      patch.is_archived = 0;
+    }
+    return this._upsertConversationUserState(conversationId, userUuid, patch);
+  }
+
+  setConversationArchived(conversationId, userUuid, isArchived) {
+    const archived = Boolean(isArchived);
+    const patch = {
+      is_archived: archived ? 1 : 0,
+    };
+    if (archived) {
+      patch.is_pinned = 0;
+      patch.pinned_at = 0;
+    }
+    return this._upsertConversationUserState(conversationId, userUuid, patch);
+  }
+
+  setConversationManualUnread(conversationId, userUuid, isUnread) {
+    return this._upsertConversationUserState(conversationId, userUuid, {
+      manual_unread: isUnread ? 1 : 0,
+    });
+  }
+
+  clearConversationForUser(conversationId, userUuid) {
+    const convId = String(conversationId || '');
+    const uUuid = String(userUuid || '');
+    const msgRow = this.db.prepare(
+      'SELECT COALESCE(MAX(created_at), 0) AS mx FROM messages WHERE conversation_id = ?'
+    ).get(convId);
+    const mx = Number(msgRow?.mx || 0);
+    const cutoffTs = Math.max(Date.now(), mx);
+    const existing = this.getConversationUserState(convId, uUuid);
+
+    this._upsertConversationUserState(convId, uUuid, {
+      cleared_before_ts: Math.max(existing.clearedBeforeTs, cutoffTs),
+      manual_unread: 0,
+    });
+    this.markConversationRead(convId, uUuid);
+    return this.getConversationUserState(convId, uUuid);
+  }
+
+  deleteConversationForUser(conversationId, userUuid) {
+    const convId = String(conversationId || '');
+    const uUuid = String(userUuid || '');
+    const msgRow = this.db.prepare(
+      'SELECT COALESCE(MAX(created_at), 0) AS mx FROM messages WHERE conversation_id = ?'
+    ).get(convId);
+    const mx = Number(msgRow?.mx || 0);
+    const cutoffTs = Math.max(Date.now(), mx);
+    const existing = this.getConversationUserState(convId, uUuid);
+
+    this._upsertConversationUserState(convId, uUuid, {
+      is_deleted: 1,
+      cleared_before_ts: Math.max(existing.clearedBeforeTs, cutoffTs),
+      is_pinned: 0,
+      pinned_at: 0,
+      is_archived: 0,
+      manual_unread: 0,
+    });
+    this.markConversationRead(convId, uUuid);
+    return this.getConversationUserState(convId, uUuid);
+  }
+
   getConversations(myUuid) {
     const convs = myUuid
       ? this.db.prepare(`
-          SELECT DISTINCT c.* FROM conversations c
+          SELECT DISTINCT c.*,
+                 cus.is_pinned, cus.pinned_at, cus.is_archived,
+                 cus.manual_unread, cus.cleared_before_ts
+          FROM conversations c
           JOIN conversation_members cm ON cm.conversation_id = c.id
+          LEFT JOIN conversation_user_state cus ON cus.conversation_id = c.id AND cus.user_uuid = ?
           WHERE cm.peer_uuid = ?
+            AND COALESCE(cus.is_deleted, 0) = 0
           ORDER BY c.updated_at DESC
-        `).all(myUuid)
+        `).all(myUuid, myUuid)
       : this.db.prepare('SELECT * FROM conversations ORDER BY updated_at DESC').all();
 
     const results = convs.map((conv) => {
@@ -1408,12 +1581,15 @@ class TwinSyncDatabase {
         peer = members.find((m) => m.uuid !== myUuid) || members[0] || null;
       }
 
+      const clearedBeforeTs = Number(conv.cleared_before_ts || 0);
+
       const lastMsgRow = this.db.prepare(`
         SELECT * FROM messages
         WHERE conversation_id = ?
+          AND created_at > ?
         ORDER BY created_at DESC, lamport_ts DESC
         LIMIT 1
-      `).get(conv.id);
+      `).get(conv.id, clearedBeforeTs);
 
       const lastMessage = lastMsgRow ? this._hydrateMessages([lastMsgRow])[0] : null;
 
@@ -1424,11 +1600,12 @@ class TwinSyncDatabase {
           WHERE m.conversation_id = ?
             AND m.sender_uuid != ?
             AND m.deleted_at IS NULL
+            AND m.created_at > ?
             AND NOT EXISTS (
               SELECT 1 FROM message_receipts r
               WHERE r.message_id = m.id AND r.peer_uuid = ? AND r.status = 'read'
             )
-        `).get(conv.id, myUuid, myUuid);
+        `).get(conv.id, myUuid, clearedBeforeTs, myUuid);
         unreadCount = Number(unreadRow?.cnt || 0);
       }
 
@@ -1449,11 +1626,24 @@ class TwinSyncDatabase {
         peer,
         lastMessage,
         unreadCount,
+        isPinned: Boolean(conv.is_pinned),
+        pinnedAt: Number(conv.pinned_at || 0),
+        isArchived: Boolean(conv.is_archived),
+        manualUnread: Boolean(conv.manual_unread),
+        clearedBeforeTs,
         updated_at: sortTs,
       };
     });
 
-    results.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    results.sort((a, b) => {
+      const pinDiff = (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      if (a.isPinned && b.isPinned) {
+        const pinAtDiff = (b.pinnedAt || 0) - (a.pinnedAt || 0);
+        if (pinAtDiff !== 0) return pinAtDiff;
+      }
+      return (b.updated_at || 0) - (a.updated_at || 0);
+    });
     return results;
   }
 
@@ -1622,6 +1812,14 @@ class TwinSyncDatabase {
       this.db.prepare(`
         UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?
       `).run(createdAt, convId);
+
+      if (!(msg.deleted_at ?? msg.deletedAt)) {
+        this.db.prepare(`
+          UPDATE conversation_user_state
+          SET is_deleted = 0, updated_at = MAX(updated_at, ?)
+          WHERE conversation_id = ? AND is_deleted = 1 AND ? > cleared_before_ts
+        `).run(createdAt, convId, createdAt);
+      }
     });
     tx();
 
@@ -1660,8 +1858,17 @@ class TwinSyncDatabase {
     }
     const lim = Math.max(1, Math.min(Number(limit) || 100, 1000));
     const q = String(search || '').trim();
+    let clearedBeforeTs = 0;
+    if (actorUuid) {
+      const stateRow = this.db.prepare(
+        'SELECT cleared_before_ts FROM conversation_user_state WHERE conversation_id = ? AND user_uuid = ?'
+      ).get(conversationId, actorUuid);
+      clearedBeforeTs = Number(stateRow?.cleared_before_ts || 0);
+    }
     let rows;
     if (actorUuid) {
+      const clearClause = clearedBeforeTs > 0 ? 'AND created_at > ?' : '';
+      const clearParams = clearedBeforeTs > 0 ? [clearedBeforeTs] : [];
       if (q) {
         const like = `%${q}%`;
         rows = this.db.prepare(`
@@ -1670,23 +1877,25 @@ class TwinSyncDatabase {
             WHERE conversation_id = ?
               AND (sender_uuid = ? OR receiver_uuid = ? OR is_group = 1)
               AND deleted_at IS NULL
+              ${clearClause}
               AND (body LIKE ? OR sender_name LIKE ? OR attachment_json LIKE ? OR vault_link_path LIKE ?)
             ORDER BY created_at DESC, lamport_ts DESC
             LIMIT ?
           ) sub
           ORDER BY created_at ASC, lamport_ts ASC
-        `).all(conversationId, actorUuid, actorUuid, like, like, like, like, lim);
+        `).all(conversationId, actorUuid, actorUuid, ...clearParams, like, like, like, like, lim);
       } else {
         rows = this.db.prepare(`
           SELECT * FROM (
             SELECT * FROM messages
             WHERE conversation_id = ?
               AND (sender_uuid = ? OR receiver_uuid = ? OR is_group = 1)
+              ${clearClause}
             ORDER BY created_at DESC, lamport_ts DESC
             LIMIT ?
           ) sub
           ORDER BY created_at ASC, lamport_ts ASC
-        `).all(conversationId, actorUuid, actorUuid, lim);
+        `).all(conversationId, actorUuid, actorUuid, ...clearParams, lim);
       }
     } else if (q) {
       const like = `%${q}%`;
@@ -1748,6 +1957,14 @@ class TwinSyncDatabase {
   }
 
   markConversationRead(conversationId, readerUuid) {
+    if (conversationId && readerUuid) {
+      this.db.prepare(`
+        UPDATE conversation_user_state
+        SET manual_unread = 0, updated_at = MAX(updated_at, ?)
+        WHERE conversation_id = ? AND user_uuid = ? AND manual_unread != 0
+      `).run(Date.now(), String(conversationId), String(readerUuid));
+    }
+
     const rows = this.db.prepare(`
       SELECT m.id FROM messages m
       WHERE m.conversation_id = ?
