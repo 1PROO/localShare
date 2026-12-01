@@ -323,7 +323,7 @@
           <div class="card">
             <div class="step-num">1</div>
             <h3 data-i18n="s1Title">انقل أو شارك Setup.exe عبر الراوتر</h3>
-            <p data-i18n="s1Desc">انسخ TwinSync-Pro-Setup-2.4.0.exe لأول جهاز (x64 و32-bit مدمجان)، وسيتم حفظ نسخة مخفية في .installers لتحميلها مباشرة من أي متصفح على نفس الراوتر.</p>
+            <p data-i18n="s1Desc">انسخ TwinSync-Pro-Setup-2.4.1.exe لأول جهاز (x64 و32-bit مدمجان)، وسيتم حفظ نسخة مخفية في .installers لتحميلها مباشرة من أي متصفح على نفس الراوتر.</p>
           </div>
           <div class="card">
             <div class="step-num">2</div>
@@ -432,7 +432,7 @@
         installTitle: 'خطوات التثبيت على أجهزة بدون إنترنت',
         installSub: 'ثبّت البرنامج على أول جهاز فقط — وبقية أجهزة الشبكة تحمّله مباشرة عبر الراوتر من بوابة الويب أو عبر فلاشة USB.',
         s1Title: 'انقل أو شارك Setup.exe عبر الراوتر',
-        s1Desc: 'انسخ TwinSync-Pro-Setup-2.4.0.exe لأول جهاز (x64 و32-bit مدمجان)، وسيتم حفظ نسخة مخفية في .installers لتحميلها مباشرة من أي متصفح على نفس الراوتر.',
+        s1Desc: 'انسخ TwinSync-Pro-Setup-2.4.1.exe لأول جهاز (x64 و32-bit مدمجان)، وسيتم حفظ نسخة مخفية في .installers لتحميلها مباشرة من أي متصفح على نفس الراوتر.',
         s2Title: 'تجهيز تلقائي للشبكة والجدار الناري',
         s2Desc: 'يُنشئ المعالج مجلد C:\\ProgramData\\TwinSync_Vault، ويفتح منافذ UDP 41234 وTCP 41235/41236 على شبكات Wi-Fi وكابل Ethernet، مع فحص موثوق لغير المسؤولين وإصلاح بضغطة زر.',
         s3Title: 'ابدأ العمل والتجوال فوراً',
@@ -491,7 +491,7 @@
         installTitle: 'How to Install on Offline Windows PCs',
         installSub: 'Install once on your first PC — teammates on the same router can download Setup.exe directly from the web portal or via USB.',
         s1Title: 'Share or Copy Setup.exe',
-        s1Desc: 'Install TwinSync-Pro-Setup-2.4.0.exe on Windows 7 SP1 or Windows 10/11 (x64 + x86). It auto-caches in .installers so LAN peers can download it straight from the browser.',
+        s1Desc: 'Install TwinSync-Pro-Setup-2.4.1.exe on Windows 7 SP1 or Windows 10/11 (x64 + x86). It auto-caches in .installers so LAN peers can download it straight from the browser.',
         s2Title: 'Auto Firewall & Wi-Fi / Ethernet Guard',
         s2Desc: 'Configures C:\\ProgramData\\TwinSync_Vault, opens UDP 41234 & TCP 41235/41236 across Wi-Fi and Ethernet Cable profiles, and detects/fixes Public profiles reliably even under non-admin accounts.',
         s3Title: 'Start & Roam Immediately',
@@ -539,6 +539,11 @@
       return release.assets.find((a) => /\.exe$/i.test(a.name)) || null;
     }
 
+    function pickZipAsset(release) {
+      if (!release || !Array.isArray(release.assets)) return null;
+      return release.assets.find((a) => /\.zip$/i.test(a.name)) || null;
+    }
+
     function pickShaAsset(release) {
       if (!release || !Array.isArray(release.assets)) return null;
       return release.assets.find((a) => /sha256/i.test(a.name)) || null;
@@ -578,7 +583,7 @@
 
       const validReleases = (releases || []).filter((r) => !r.draft);
       if (validReleases.length === 0) {
-        tagBadge.textContent = 'v2.4.0';
+        tagBadge.textContent = 'v2.4.1';
         statusNote.textContent = dict.buildingNote;
         listEl.innerHTML = `
           <div class="rel-item">
@@ -596,7 +601,7 @@
       const latestExe = pickExeAsset(latest);
       const latestSha = pickShaAsset(latest);
 
-      tagBadge.textContent = latest.tag_name || 'v2.4.0';
+      tagBadge.textContent = latest.tag_name || 'v2.4.1';
       dateEl.textContent = formatDate(latest.published_at || latest.created_at);
       statusNote.textContent = dict.syncingNote;
 
@@ -619,12 +624,16 @@
 
       listEl.innerHTML = validReleases.map((rel, idx) => {
         const exe = pickExeAsset(rel);
+        const zip = pickZipAsset(rel);
         const sha = pickShaAsset(rel);
         const dlUrl = exe ? exe.browser_download_url : (rel.html_url || FALLBACK_URL);
         const sizeBadge = exe ? ` • ${formatBytes(exe.size)}` : '';
         const latestPill = idx === 0 ? `<span class="tag-badge">${dict.latestTagWord}</span>` : '';
         const shaBtn = sha
           ? `<a href="${sha.browser_download_url}" target="_blank" rel="noopener" class="btn-ghost">SHA-256</a>`
+          : '';
+        const zipBtn = zip
+          ? `<a href="${zip.browser_download_url}" target="_blank" rel="noopener" class="btn-ghost">ZIP</a>`
           : '';
         return `
           <div class="rel-item">
@@ -637,6 +646,7 @@
             </div>
             <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
               ${shaBtn}
+              ${zipBtn}
               <a href="${rel.html_url}" target="_blank" rel="noopener" class="btn-ghost">GitHub</a>
               <a href="${dlUrl}" target="_blank" rel="noopener" class="btn-primary" style="padding:9px 18px; font-size:0.9rem;">
                 ⬇ ${dict.downloadExeShort}
