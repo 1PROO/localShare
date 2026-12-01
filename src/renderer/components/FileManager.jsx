@@ -43,7 +43,8 @@ import {
   Info,
   Users,
   CheckCircle2,
-  SlidersHorizontal
+  SlidersHorizontal,
+  MoreVertical
 } from 'lucide-react';
 import { UserAvatar, DeviceTypeBadge } from './OnboardingModal';
 
@@ -331,8 +332,17 @@ export default function FileManager({
   const [dropTargetPath, setDropTargetPath] = useState(null);
   const dragCounterRef = useRef(0);
 
-  // Context Menu
+  // Context Menu & Mobile Long-Press
   const [contextMenu, setContextMenu] = useState(null); // { x, y, node | null }
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const longPressTimerRef = useRef(null);
+  const longPressOriginRef = useRef({ x: 0, y: 0 });
+  const longPressFiredRef = useRef(false);
+  const lastTouchTimeRef = useRef(0);
+  const contextOpenedAtRef = useRef(0);
+  const suppressClickUntilRef = useRef(0);
 
   // Modals
   const [newFolderModal, setNewFolderModal] = useState(false);
@@ -580,12 +590,29 @@ export default function FileManager({
     };
   }, [deepLinkTarget, loadDirectory, loadPreview]);
 
+  // Track mobile viewport (< 768px)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsMobileViewport(mq.matches);
+    sync();
+    if (mq.addEventListener) {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, []);
+
   // Close context menu on outside click or Escape
   useEffect(() => {
     if (!contextMenu) return undefined;
-    const close = () => setContextMenu(null);
+    const close = () => {
+      if (Date.now() - contextOpenedAtRef.current < 450) return;
+      setContextMenu(null);
+    };
     const onKey = (e) => {
-      if (e.key === 'Escape') close();
+      if (e.key === 'Escape') setContextMenu(null);
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -1262,16 +1289,74 @@ export default function FileManager({
     }
   };
 
-  const openContextMenuAt = (e, node = null) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const cancelVaultLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const openContextMenuAt = (e, node = null, { fromTouch = false } = {}) => {
+    if (e?.preventDefault) e.preventDefault();
+    if (e?.stopPropagation) e.stopPropagation();
+    if (!fromTouch && Date.now() - lastTouchTimeRef.current < 900) return;
     if (node) setSelectedRelPath(node.rel_path);
     const menuWidth = 228;
     const menuHeight = node ? 340 : 160;
-    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuWidth - 12));
-    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuHeight - 12));
+    const rawX = Number(e?.clientX) || 16;
+    const rawY = Number(e?.clientY) || 16;
+    const x = Math.min(rawX, Math.max(8, window.innerWidth - menuWidth - 12));
+    const y = Math.min(rawY, Math.max(8, window.innerHeight - menuHeight - 12));
+    contextOpenedAtRef.current = Date.now();
     setContextMenu({ x, y, node });
   };
+
+  const makeTouchHandlers = (node) => ({
+    onTouchStart: (e) => {
+      if (e.touches.length !== 1) {
+        cancelVaultLongPress();
+        return;
+      }
+      lastTouchTimeRef.current = Date.now();
+      const touch = e.touches[0];
+      longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
+      longPressFiredRef.current = false;
+      cancelVaultLongPress();
+      longPressTimerRef.current = setTimeout(() => {
+        longPressTimerRef.current = null;
+        longPressFiredRef.current = true;
+        suppressClickUntilRef.current = Date.now() + 800;
+        lastTouchTimeRef.current = Date.now();
+        if (navigator.vibrate) navigator.vibrate(15);
+        openContextMenuAt(
+          { clientX: touch.clientX, clientY: touch.clientY },
+          node,
+          { fromTouch: true }
+        );
+      }, 500);
+    },
+    onTouchMove: (e) => {
+      if (e.touches.length !== 1) {
+        cancelVaultLongPress();
+        return;
+      }
+      const dx = e.touches[0].clientX - longPressOriginRef.current.x;
+      const dy = e.touches[0].clientY - longPressOriginRef.current.y;
+      if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+        cancelVaultLongPress();
+      }
+    },
+    onTouchEnd: () => {
+      lastTouchTimeRef.current = Date.now();
+      cancelVaultLongPress();
+      if (longPressFiredRef.current) {
+        suppressClickUntilRef.current = Date.now() + 800;
+      }
+    },
+    onTouchCancel: () => {
+      cancelVaultLongPress();
+    }
+  });
 
   const handleCycleSort = (field) => {
     if (sortBy === field) {
@@ -1301,22 +1386,22 @@ export default function FileManager({
               setNewFolderName('');
               setNewFolderModal(true);
             }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition"
+            className="inline-flex items-center gap-1.5 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition min-h-[40px] md:min-h-0"
           >
-            <FolderPlus className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <FolderPlus className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
             <span>{t('vaultNewFolder')}</span>
           </button>
 
           <button
             type="button"
             onClick={handleUploadFromDialog}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
+            className="inline-flex items-center gap-1.5 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition min-h-[40px] md:min-h-0"
           >
-            <Upload className="w-3.5 h-3.5" strokeWidth={1.5} />
+            <Upload className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
             <span>{t('vaultUpload')}</span>
           </button>
 
-          <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
+          <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 hidden sm:block" />
 
           <button
             type="button"
@@ -1326,7 +1411,7 @@ export default function FileManager({
               setClipboard({ op: 'cut', paths: [selectedNode.rel_path] })
             }
             title={`${t('vaultCut')} (Ctrl+X)`}
-            className="p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
+            className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
             <Scissors className="w-4 h-4" strokeWidth={1.5} />
           </button>
@@ -1339,7 +1424,7 @@ export default function FileManager({
               setClipboard({ op: 'copy', paths: [selectedNode.rel_path] })
             }
             title={`${t('vaultCopy')} (Ctrl+C)`}
-            className="p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
+            className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
             <Copy className="w-4 h-4" strokeWidth={1.5} />
           </button>
@@ -1349,7 +1434,7 @@ export default function FileManager({
             disabled={!clipboard?.paths?.length}
             onClick={handlePaste}
             title={`${t('vaultPaste')} (Ctrl+V)`}
-            className="p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
+            className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
             <ClipboardPaste className="w-4 h-4" strokeWidth={1.5} />
           </button>
@@ -1362,7 +1447,7 @@ export default function FileManager({
               setRenameModal({ node: selectedNode, value: selectedNode.name })
             }
             title={`${t('vaultRename')} (F2)`}
-            className="p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
+            className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
             <Edit3 className="w-4 h-4" strokeWidth={1.5} />
           </button>
@@ -1372,14 +1457,14 @@ export default function FileManager({
             disabled={!selectedNode}
             onClick={() => selectedNode && handleDeleteNode(selectedNode)}
             title={`${t('vaultDelete')} (Del)`}
-            className="p-1.5 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-35 transition"
+            className="p-2.5 md:p-1.5 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-35 transition"
           >
             <Trash2 className="w-4 h-4" strokeWidth={1.5} />
           </button>
         </div>
 
         {/* Right Controls: Sort, View, Search, Preview Toggle */}
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 w-full md:w-auto max-w-full">
           {/* Sort Selector */}
           <div className="inline-flex flex-wrap items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-0.5 border border-slate-200/70 dark:border-slate-700/70 text-[11px] max-w-full">
             {[
@@ -1391,7 +1476,7 @@ export default function FileManager({
                 key={opt.id}
                 type="button"
                 onClick={() => handleCycleSort(opt.id)}
-                className={`px-2 py-1 rounded-lg font-medium flex items-center gap-1 transition ${
+                className={`px-2.5 py-1.5 md:px-2 md:py-1 rounded-lg font-medium flex items-center gap-1 transition ${
                   sortBy === opt.id
                     ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
@@ -1411,30 +1496,30 @@ export default function FileManager({
               type="button"
               onClick={() => setViewMode('grid')}
               title={t('vaultViewGrid')}
-              className={`p-1.5 rounded-lg transition ${
+              className={`p-2 md:p-1.5 rounded-lg transition ${
                 viewMode === 'grid'
                   ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <LayoutGrid className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
             </button>
             <button
               type="button"
               onClick={() => setViewMode('list')}
               title={t('vaultViewList')}
-              className={`p-1.5 rounded-lg transition ${
+              className={`p-2 md:p-1.5 rounded-lg transition ${
                 viewMode === 'list'
                   ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              <List className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <List className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
             </button>
           </div>
 
           {/* Search */}
-          <div className="relative min-w-0 max-w-full">
+          <div className="relative flex-1 min-w-[130px] sm:flex-none max-w-full">
             <Search
               className="w-3.5 h-3.5 text-slate-400 absolute start-2.5 top-1/2 -translate-y-1/2"
               strokeWidth={1.5}
@@ -1444,7 +1529,7 @@ export default function FileManager({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t('vaultSearchPlaceholder')}
-              className="w-36 sm:w-48 max-w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 ps-8 pe-7 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+              className="w-full sm:w-48 max-w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 ps-8 pe-7 py-2 md:py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
             />
             {searchQuery && (
               <button
@@ -1462,14 +1547,14 @@ export default function FileManager({
             type="button"
             onClick={() => setShowPreviewPane((p) => !p)}
             title={t('vaultPreviewPane')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-2 md:py-1.5 rounded-xl text-xs font-semibold border transition min-h-[38px] md:min-h-0 ${
               showPreviewPane
                 ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-300 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300'
                 : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
             }`}
           >
-            <PanelRight className="w-3.5 h-3.5" strokeWidth={1.5} />
-            {!compact && <span>{t('vaultPreviewPane')}</span>}
+            <PanelRight className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
+            {!compact && <span className="hidden sm:inline">{t('vaultPreviewPane')}</span>}
           </button>
         </div>
       </header>
@@ -1612,9 +1697,13 @@ export default function FileManager({
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Explorer Items Canvas */}
         <div
-          className="flex-1 min-w-0 h-full overflow-y-auto p-4 relative"
-          onClick={() => setSelectedRelPath(null)}
+          className="flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden p-3 sm:p-4 relative"
+          onClick={() => {
+            if (suppressClickUntilRef.current > Date.now()) return;
+            setSelectedRelPath(null);
+          }}
           onContextMenu={(e) => openContextMenuAt(e, null)}
+          {...makeTouchHandlers(null)}
           onDragEnter={handleExplorerDragEnter}
           onDragOver={handleExplorerDragOver}
           onDragLeave={handleExplorerDragLeave}
@@ -1687,14 +1776,19 @@ export default function FileManager({
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (suppressClickUntilRef.current > Date.now()) return;
                       setSelectedRelPath(node.rel_path);
+                      if (isMobileViewport && node.is_dir) {
+                        handleOpenItem(node);
+                      }
                     }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
                       handleOpenItem(node);
                     }}
                     onContextMenu={(e) => openContextMenuAt(e, node)}
-                    className={`group relative rounded-2xl p-3.5 border cursor-pointer transition flex flex-col items-center text-center gap-2 ${
+                    {...makeTouchHandlers(node)}
+                    className={`ts-touch-item group relative rounded-2xl p-3.5 border cursor-pointer transition flex flex-col items-center text-center gap-2 ${
                       isFolderDropTarget
                         ? 'bg-indigo-100/80 dark:bg-indigo-500/25 border-indigo-500 ring-2 ring-indigo-500'
                         : isSelected
@@ -1702,6 +1796,24 @@ export default function FileManager({
                         : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-sm'
                     }`}
                   >
+                    {/* Mobile Quick Menu Trigger */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        openContextMenuAt(
+                          { clientX: rect.left, clientY: rect.bottom + 4 },
+                          node,
+                          { fromTouch: true }
+                        );
+                      }}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      aria-label={t('open')}
+                      className="md:hidden absolute top-2 end-2 z-10 w-8 h-8 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
+                    </button>
                     {/* Live Presence Badge (Top-Start) */}
                     {presEntries.length > 0 && (
                       <div className="absolute top-2.5 start-2.5">
@@ -1756,13 +1868,13 @@ export default function FileManager({
             </div>
           ) : (
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 overflow-hidden">
-              <table className="w-full text-start border-collapse text-xs">
+              <table className="w-full table-fixed md:table-auto text-start border-collapse text-xs">
                 <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 border-b border-slate-200/80 dark:border-slate-800">
                   <tr>
                     <th className="py-2.5 px-3 text-start font-semibold">
                       {t('vaultSortName')}
                     </th>
-                    <th className="py-2.5 px-3 text-start font-semibold">
+                    <th className="py-2.5 px-3 text-start font-semibold w-20 md:w-auto">
                       {t('vaultSortSize')}
                     </th>
                     <th className="py-2.5 px-3 text-start font-semibold hidden sm:table-cell">
@@ -1771,6 +1883,7 @@ export default function FileManager({
                     <th className="py-2.5 px-3 text-start font-semibold hidden md:table-cell">
                       {t('owner')}
                     </th>
+                    <th className="py-2.5 px-1.5 w-10 md:hidden" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
@@ -1826,14 +1939,19 @@ export default function FileManager({
                         }}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (suppressClickUntilRef.current > Date.now()) return;
                           setSelectedRelPath(node.rel_path);
+                          if (isMobileViewport && node.is_dir) {
+                            handleOpenItem(node);
+                          }
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
                           handleOpenItem(node);
                         }}
                         onContextMenu={(e) => openContextMenuAt(e, node)}
-                        className={`cursor-pointer transition ${
+                        {...makeTouchHandlers(node)}
+                        className={`ts-touch-item cursor-pointer transition ${
                           isFolderDropTarget
                             ? 'bg-indigo-100 dark:bg-indigo-500/25'
                             : isSelected
@@ -1893,6 +2011,25 @@ export default function FileManager({
                               ? identity?.display_name || t('me')
                               : t('unknown'))}
                         </td>
+                        <td className="py-1.5 px-1 md:hidden text-end">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openContextMenuAt(
+                                { clientX: rect.left, clientY: rect.bottom + 4 },
+                                node,
+                                { fromTouch: true }
+                              );
+                            }}
+                            onTouchStart={(e) => e.stopPropagation()}
+                            aria-label={t('open')}
+                            className="w-9 h-9 rounded-full inline-flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
+                          </button>
+                        </td>
                       </tr>
                     );
                   })}
@@ -1915,9 +2052,9 @@ export default function FileManager({
         {/* RIGHT PREVIEW PANE */}
         {showPreviewPane && (
           <aside
-            className={`${
-              compact ? 'w-64' : 'w-80 xl:w-96'
-            } shrink-0 h-full bg-white dark:bg-slate-900 border-s border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden`}
+            className={`fixed inset-0 z-40 md:static ${
+              compact ? 'md:w-64' : 'md:w-80 xl:w-96'
+            } shrink-0 h-full bg-white dark:bg-slate-900 md:border-s border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden`}
           >
             <div className="px-4 py-3 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
               <span className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
@@ -2103,13 +2240,31 @@ export default function FileManager({
         )}
       </div>
 
-      {/* FULL CONTEXT MENU (8 Items) */}
+      {/* FULL CONTEXT MENU (Desktop Floating / Mobile Bottom Sheet) */}
       {contextMenu && (
-        <div
-          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-          onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 text-xs"
-        >
+        <>
+          {isMobileViewport && (
+            <div
+              onClick={() => setContextMenu(null)}
+              className="fixed inset-0 z-40 bg-slate-950/50"
+            />
+          )}
+          <div
+            style={
+              isMobileViewport
+                ? undefined
+                : { left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }
+            }
+            onClick={(e) => e.stopPropagation()}
+            className={
+              isMobileViewport
+                ? 'fixed inset-x-0 bottom-0 z-50 max-h-[82dvh] overflow-y-auto rounded-t-2xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-700 shadow-2xl px-2 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] text-sm space-y-0.5'
+                : 'fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl py-1.5 text-xs'
+            }
+          >
+            {isMobileViewport && (
+              <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2" />
+            )}
           {contextMenu.node ? (
             <>
               {/* 1. Open */}
@@ -2341,7 +2496,8 @@ export default function FileManager({
               </button>
             </>
           )}
-        </div>
+          </div>
+        </>
       )}
 
       {/* MODAL: New Folder */}

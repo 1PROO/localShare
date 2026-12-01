@@ -386,6 +386,15 @@ export default function ChatWorkspace({
 }) {
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [compactShowThread, setCompactShowThread] = useState(Boolean(activeChatId));
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const longPressTimerRef = useRef(null);
+  const longPressOriginRef = useRef({ x: 0, y: 0 });
+  const longPressFiredRef = useRef(false);
+  const lastTouchTimeRef = useRef(0);
+  const menuOpenedAtRef = useRef(0);
+  const suppressClickUntilRef = useRef(0);
 
   const [messages, setMessages] = useState([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
@@ -480,10 +489,25 @@ export default function ChatWorkspace({
     setDebouncedMsgSearch('');
   }, [activeChatId]);
 
+  // Track mobile viewport (< 768px)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsMobileViewport(mq.matches);
+    sync();
+    if (mq.addEventListener) {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, []);
+
   // Close floating message dropdown menu on outside click or Escape
   useEffect(() => {
     if (!msgMenu) return undefined;
     const handlePointerDown = (e) => {
+      if (Date.now() - menuOpenedAtRef.current < 450) return;
       if (msgMenuRef.current && msgMenuRef.current.contains(e.target)) return;
       setMsgMenu(null);
     };
@@ -507,6 +531,7 @@ export default function ChatWorkspace({
   useEffect(() => {
     if (!chatCtxMenu) return undefined;
     const handlePointerDown = (e) => {
+      if (Date.now() - menuOpenedAtRef.current < 450) return;
       if (chatCtxMenuRef.current && chatCtxMenuRef.current.contains(e.target)) return;
       setChatCtxMenu(null);
     };
@@ -528,14 +553,68 @@ export default function ChatWorkspace({
     };
   }, [chatCtxMenu]);
 
-  const openMessageMenu = useCallback((e, msg) => {
+  const cancelLongPress = useCallback(() => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  const makeLongPressHandlers = useCallback(
+    (onLongPress) => ({
+      onTouchStart: (e) => {
+        if (e.touches.length !== 1) {
+          cancelLongPress();
+          return;
+        }
+        lastTouchTimeRef.current = Date.now();
+        const touch = e.touches[0];
+        longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
+        longPressFiredRef.current = false;
+        cancelLongPress();
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null;
+          longPressFiredRef.current = true;
+          suppressClickUntilRef.current = Date.now() + 800;
+          lastTouchTimeRef.current = Date.now();
+          if (navigator.vibrate) navigator.vibrate(15);
+          onLongPress({ clientX: touch.clientX, clientY: touch.clientY });
+        }, 500);
+      },
+      onTouchMove: (e) => {
+        if (e.touches.length !== 1) {
+          cancelLongPress();
+          return;
+        }
+        const dx = e.touches[0].clientX - longPressOriginRef.current.x;
+        const dy = e.touches[0].clientY - longPressOriginRef.current.y;
+        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+          cancelLongPress();
+        }
+      },
+      onTouchEnd: () => {
+        lastTouchTimeRef.current = Date.now();
+        cancelLongPress();
+        if (longPressFiredRef.current) {
+          suppressClickUntilRef.current = Date.now() + 800;
+        }
+      },
+      onTouchCancel: () => {
+        cancelLongPress();
+      }
+    }),
+    [cancelLongPress]
+  );
+
+  const openMessageMenu = useCallback((e, msg, { fromTouch = false } = {}) => {
     if (!msg || msg.deleted_at) return;
+    if (!fromTouch && Date.now() - lastTouchTimeRef.current < 900) return;
     setChatCtxMenu(null);
     const menuW = 228;
     const menuH = 268;
-    let rawX = e.clientX;
-    let rawY = e.clientY;
-    if (!rawX && !rawY && e.currentTarget) {
+    let rawX = Number(e?.clientX) || 0;
+    let rawY = Number(e?.clientY) || 0;
+    if (!rawX && !rawY && e?.currentTarget) {
       const rect = e.currentTarget.getBoundingClientRect();
       rawX = rect.left;
       rawY = rect.bottom + 4;
@@ -546,18 +625,20 @@ export default function ChatWorkspace({
     const preferredY = rawY + menuH > window.innerHeight - 8 ? rawY - menuH : rawY;
     const x = Math.max(8, Math.min(preferredX, maxX));
     const y = Math.max(8, Math.min(preferredY, maxY));
+    menuOpenedAtRef.current = Date.now();
     setMsgMenu({ msg, x, y });
   }, []);
 
   const openChatContextMenu = useCallback(
-    (e, conv) => {
+    (e, conv, { fromTouch = false } = {}) => {
       if (!conv) return;
+      if (!fromTouch && Date.now() - lastTouchTimeRef.current < 900) return;
       setMsgMenu(null);
       const menuW = 232;
       const menuH = conv.isArchived ? 260 : 300;
-      let rawX = e.clientX;
-      let rawY = e.clientY;
-      if (!rawX && !rawY && e.currentTarget) {
+      let rawX = Number(e?.clientX) || 0;
+      let rawY = Number(e?.clientY) || 0;
+      if (!rawX && !rawY && e?.currentTarget) {
         const rect = e.currentTarget.getBoundingClientRect();
         rawX = isRtl ? rect.right : rect.left;
         rawY = rect.bottom + 4;
@@ -574,6 +655,7 @@ export default function ChatWorkspace({
       const preferredY = rawY + menuH > window.innerHeight - 8 ? rawY - menuH : rawY;
       const x = Math.max(8, Math.min(preferredX, maxX));
       const y = Math.max(8, Math.min(preferredY, maxY));
+      menuOpenedAtRef.current = Date.now();
       setChatCtxMenu({ conv, x, y });
     },
     [isRtl]
@@ -902,7 +984,7 @@ export default function ChatWorkspace({
 
   const handleSelectConversation = (convId) => {
     onSelectChat?.(convId);
-    if (compact) setCompactShowThread(true);
+    if (compact || isMobileViewport) setCompactShowThread(true);
   };
 
   const handleStartDm = async (peerUuid) => {
@@ -1640,8 +1722,9 @@ export default function ChatWorkspace({
     return peers.find((p) => p.uuid === convPeer.uuid) || convPeer;
   }, [activeConversation, peers]);
 
-  const showSidebar = !compact || !compactShowThread || !activeChatId;
-  const showThread = !compact || (compactShowThread && Boolean(activeChatId));
+  const singlePane = compact || isMobileViewport;
+  const showSidebar = !singlePane || !compactShowThread || !activeChatId;
+  const showThread = !singlePane || (compactShowThread && Boolean(activeChatId));
 
   const BackChevron = isRtl ? ArrowRight : ArrowLeft;
   const BreadcrumbArrow = isRtl ? ChevronLeft : ChevronRight;
@@ -1663,16 +1746,20 @@ export default function ChatWorkspace({
     return (
       <div
         key={conv.id}
-        className="relative group"
+        className="relative group ts-touch-item"
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
           openChatContextMenu(e, conv);
         }}
+        {...makeLongPressHandlers((coords) => openChatContextMenu(coords, conv, { fromTouch: true }))}
       >
         <button
           type="button"
-          onClick={() => handleSelectConversation(conv.id)}
+          onClick={() => {
+            if (suppressClickUntilRef.current > Date.now()) return;
+            handleSelectConversation(conv.id);
+          }}
           className={`w-full px-3.5 py-3 flex items-center gap-3 text-start transition ${
             isActive
               ? 'bg-indigo-50/90 dark:bg-indigo-500/15'
@@ -1781,7 +1868,7 @@ export default function ChatWorkspace({
       {showSidebar && (
         <aside
           className={`${
-            compact ? 'w-full' : 'w-80 xl:w-[340px]'
+            singlePane ? 'w-full' : 'w-80 xl:w-[340px]'
           } shrink-0 h-full bg-white dark:bg-slate-900 border-e border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden`}
         >
           {/* Sidebar Header */}
@@ -1999,11 +2086,11 @@ export default function ChatWorkspace({
               {/* Thread Header */}
               <header className="px-4 py-3 bg-white/95 dark:bg-slate-900/95 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 z-10">
                 <div className="flex items-center gap-3 min-w-0">
-                  {compact && (
+                  {singlePane && (
                     <button
                       type="button"
                       onClick={() => setCompactShowThread(false)}
-                      className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition shrink-0"
+                      className="min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition shrink-0 flex items-center justify-center"
                       title={t('back')}
                     >
                       <BackChevron className="w-4 h-4" strokeWidth={1.5} />
@@ -2192,7 +2279,10 @@ export default function ChatWorkspace({
                             e.preventDefault();
                             openMessageMenu(e, msg);
                           }}
-                          className={`group relative w-fit max-w-[68%] h-auto px-3 pt-2 pb-1.5 shadow-sm transition-all ${
+                          {...makeLongPressHandlers((coords) => {
+                            if (!isDeleted) openMessageMenu(coords, msg, { fromTouch: true });
+                          })}
+                          className={`ts-touch-item group relative w-fit max-w-[85%] md:max-w-[68%] h-auto px-3 pt-2 pb-1.5 shadow-sm transition-all ${
                             isFirstInGroup
                               ? isMine
                                 ? 'rounded-2xl rounded-se-none ts-bubble-tail-me'
@@ -2631,7 +2721,7 @@ export default function ChatWorkspace({
                       type="button"
                       onClick={handleAttachFiles}
                       title={t('chatAttach')}
-                      className="p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition shrink-0"
+                      className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition shrink-0 flex items-center justify-center"
                     >
                       <Paperclip className="w-4 h-4" strokeWidth={1.5} />
                     </button>
@@ -2649,14 +2739,14 @@ export default function ChatWorkspace({
                       }}
                       placeholder={t('chatMessagePlaceholder')}
                       dir="auto"
-                      className="flex-1 max-h-28 resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 transition"
+                      className="flex-1 min-w-0 min-h-[44px] md:min-h-0 max-h-28 resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm md:text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 transition"
                     />
 
                     {composerText.trim() ? (
                       <button
                         type="submit"
                         title={t('chatSend')}
-                        className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition shrink-0"
+                        className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition shrink-0 flex items-center justify-center"
                       >
                         <Send className="w-4 h-4" strokeWidth={1.5} />
                       </button>
@@ -2665,7 +2755,7 @@ export default function ChatWorkspace({
                         type="button"
                         onClick={startRecording}
                         title={t('chatRecordVoice')}
-                        className="p-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition shrink-0"
+                        className="min-w-[44px] min-h-[44px] md:min-w-0 md:min-h-0 p-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition shrink-0 flex items-center justify-center"
                       >
                         <Mic className="w-4 h-4" strokeWidth={1.5} />
                       </button>
@@ -3351,18 +3441,36 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* FLOATING CONTEXT DROPDOWN MENU (Hover Chevron or Right-Click) */}
+      {/* FLOATING CONTEXT DROPDOWN MENU (Hover Chevron or Right-Click / Mobile Bottom Sheet) */}
       {msgMenu?.msg && !msgMenu.msg.deleted_at && (() => {
         const menuMsg = msgMenu.msg;
         const isMenuMine = menuMsg.sender_uuid === identity?.uuid;
         return (
-          <div
-            ref={msgMenuRef}
-            role="menu"
-            style={{ left: `${msgMenu.x}px`, top: `${msgMenu.y}px` }}
-            onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 wm-animate-in"
-          >
+          <>
+            {isMobileViewport && (
+              <div
+                onClick={() => setMsgMenu(null)}
+                className="fixed inset-0 z-40 bg-slate-950/50"
+              />
+            )}
+            <div
+              ref={msgMenuRef}
+              role="menu"
+              style={
+                isMobileViewport
+                  ? undefined
+                  : { left: `${msgMenu.x}px`, top: `${msgMenu.y}px` }
+              }
+              onClick={(e) => e.stopPropagation()}
+              className={
+                isMobileViewport
+                  ? 'fixed inset-x-0 bottom-0 z-50 rounded-t-2xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-700 shadow-2xl px-3 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-1'
+                  : 'fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 wm-animate-in'
+              }
+            >
+              {isMobileViewport && (
+                <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2" />
+              )}
             {/* Quick Emoji Reaction Bar */}
             <div className="flex items-center justify-between gap-0.5 px-1 py-1">
               {REACTION_EMOJIS.map((emoji) => (
@@ -3438,30 +3546,49 @@ export default function ChatWorkspace({
                 type="button"
                 role="menuitem"
                 onClick={() => handleDeleteMessage(menuMsg)}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition text-start"
+                className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 rounded-xl text-sm md:text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition text-start"
               >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                <Trash2 className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" strokeWidth={1.75} />
                 <span>{t('chatDelete')}</span>
               </button>
             )}
-          </div>
+            </div>
+          </>
         );
       })()}
 
-      {/* FLOATING CONVERSATION CONTEXT MENU (Right-Click or Hover Chevron) */}
+      {/* FLOATING CONVERSATION CONTEXT MENU (Right-Click or Hover Chevron / Mobile Bottom Sheet) */}
       {chatCtxMenu?.conv && (() => {
         const ctxConv =
           conversations.find((c) => c.id === chatCtxMenu.conv.id) || chatCtxMenu.conv;
         const isUnreadNow =
           Number(ctxConv.unreadCount || 0) > 0 || Boolean(ctxConv.manualUnread);
         return (
-          <div
-            ref={chatCtxMenuRef}
-            role="menu"
-            style={{ left: `${chatCtxMenu.x}px`, top: `${chatCtxMenu.y}px` }}
-            onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 wm-animate-in"
-          >
+          <>
+            {isMobileViewport && (
+              <div
+                onClick={() => setChatCtxMenu(null)}
+                className="fixed inset-0 z-40 bg-slate-950/50"
+              />
+            )}
+            <div
+              ref={chatCtxMenuRef}
+              role="menu"
+              style={
+                isMobileViewport
+                  ? undefined
+                  : { left: `${chatCtxMenu.x}px`, top: `${chatCtxMenu.y}px` }
+              }
+              onClick={(e) => e.stopPropagation()}
+              className={
+                isMobileViewport
+                  ? 'fixed inset-x-0 bottom-0 z-50 rounded-t-2xl bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-700 shadow-2xl px-3 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-1'
+                  : 'fixed z-50 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-1.5 wm-animate-in'
+              }
+            >
+              {isMobileViewport && (
+                <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2" />
+              )}
             {/* 1. Pin / Unpin (only when not archived) */}
             {!ctxConv.isArchived && (
               <button
@@ -3560,12 +3687,13 @@ export default function ChatWorkspace({
                 setChatCtxMenu(null);
                 setChatConfirmModal({ kind: 'delete', conv: ctxConv });
               }}
-              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition text-start"
+              className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 rounded-xl text-sm md:text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 transition text-start"
             >
-              <Trash2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <Trash2 className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{t('chatDeleteConversation', 'Delete chat')}</span>
             </button>
-          </div>
+            </div>
+          </>
         );
       })()}
 

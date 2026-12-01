@@ -243,7 +243,13 @@ function pickBrowserFiles({ multiple = true, accept = '' } = {}) {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = Boolean(multiple);
-    if (accept) input.accept = accept;
+    const isAndroid =
+      typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+    if (accept) {
+      input.accept = accept;
+    } else if (isAndroid) {
+      input.accept = 'application/octet-stream,application/*,text/*,image/*,video/*,audio/*';
+    }
     input.style.position = 'fixed';
     input.style.top = '-9999px';
     input.style.opacity = '0';
@@ -266,7 +272,7 @@ function pickBrowserFiles({ multiple = true, accept = '' } = {}) {
           const picked = Array.from(input.files || []);
           finish(picked.length > 0 ? picked : null);
         }
-      }, 350);
+      }, isAndroid ? 900 : 400);
     };
 
     input.addEventListener('change', () => {

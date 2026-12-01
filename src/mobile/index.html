@@ -369,7 +369,7 @@
                   <button id="btn-rec-send" class="btn btn-primary btn-sm" type="button">Send</button>
                 </div>
                 <form id="composer-form" class="composer-bar">
-                  <input id="chat-file-input" type="file" class="hidden" />
+                  <input id="chat-file-input" type="file" multiple class="hidden" />
                   <button id="btn-attach-file" class="icon-btn" type="button" title="Attach">📎</button>
                   <input id="composer-input" type="text" class="input composer-input" autocomplete="off" placeholder="Message..." />
                   <button id="btn-voice-rec" class="icon-btn" type="button" title="Voice Note">🎤</button>
@@ -383,8 +383,9 @@
           <section id="tab-files" class="tab-view">
             <div class="pane-toolbar">
               <input id="vault-search-input" type="search" class="input" placeholder="Search Vault..." />
+              <button id="btn-vault-paste" class="btn btn-ghost btn-sm hidden" type="button" title="Paste">📋</button>
               <button id="btn-vault-new-folder" class="btn btn-ghost btn-sm" type="button" title="New Folder">📁+</button>
-              <input id="vault-upload-input" type="file" class="hidden" />
+              <input id="vault-upload-input" type="file" multiple class="hidden" />
               <button id="btn-vault-upload" class="btn btn-primary btn-sm" type="button" title="Upload">⬆</button>
             </div>
             <div id="vault-breadcrumbs" class="breadcrumbs"></div>

@@ -702,8 +702,8 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen w-screen flex bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
-      {/* Slim 68px Navigation Rail */}
+    <div className="h-[100dvh] w-full flex flex-col md:flex-row bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* Slim 68px Navigation Rail (Desktop) / Bottom Bar (Mobile) */}
       <NavigationRail
         t={t}
         viewMode={viewMode}
@@ -718,7 +718,7 @@ export default function App() {
       />
 
       {/* Main Active Workspace */}
-      <main className="flex-1 min-w-0 h-full flex overflow-hidden">
+      <main className="flex-1 min-w-0 min-h-0 h-full flex overflow-hidden">
         {viewMode === 'chats' && (
           <div className="flex-1 min-w-0 h-full flex">
             <ChatWorkspace
@@ -759,7 +759,7 @@ export default function App() {
         )}
 
         {viewMode === 'split' && (
-          <div className="flex-1 min-w-0 h-full grid grid-cols-2 divide-x rtl:divide-x-reverse divide-slate-200 dark:divide-slate-800 overflow-hidden">
+          <div className="flex-1 min-w-0 h-full grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x rtl:md:divide-x-reverse divide-slate-200 dark:divide-slate-800 overflow-hidden">
             <div className="min-w-0 h-full flex overflow-hidden">
               <ChatWorkspace
                 t={t}

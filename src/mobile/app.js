@@ -145,7 +145,38 @@
       chatArchived: 'تمت أرشفة المحادثة',
       chatUnarchived: 'تمت استعادة المحادثة من الأرشيف',
       chatMarkedUnread: 'تم التحديد كغير مقروءة',
-      chatMarkedRead: 'تم التحديد كمقروءة'
+      chatMarkedRead: 'تم التحديد كمقروءة',
+      open: 'فتح',
+      quickPreview: 'معاينة سريعة',
+      sendToChat: 'إرسال لمحادثة...',
+      cut: 'قص',
+      copy: 'نسخ',
+      paste: 'لصق هنا',
+      rename: 'إعادة تسمية',
+      deleteItem: 'حذف إلى السلة',
+      confirmDeleteItem: 'هل تريد نقل هذا العنصر إلى سلة المحذوفات؟',
+      properties: 'الخصائص',
+      permissions: 'الصلاحيات وكلمة المرور',
+      uploadFilesSelected: 'ملفات محددة للرفع',
+      uploading: 'جاري الرفع...',
+      renamed: 'تمت إعادة التسمية بنجاح',
+      deletedToTrash: 'تم النقل إلى سلة المحذوفات',
+      pasted: 'تم اللصق بنجاح',
+      copiedToClipboard: 'تم النسخ — افتح المجلد المطلوب واضغط لصق',
+      cutToClipboard: 'تم القص — افتح المجلد المطلوب واضغط لصق',
+      refresh: 'تحديث',
+      chooseChat: 'اختر المحادثة',
+      sentToChat: 'تم الإرسال للمحادثة بنجاح',
+      owner: 'المالك',
+      sizeLabel: 'الحجم',
+      pathLabel: 'المسار',
+      moreOptions: 'خيارات',
+      permMode: 'وضع الصلاحية',
+      permPublic: 'عام (للكل)',
+      permPrivate: 'خاص (لي فقط)',
+      folderPasswordLabel: 'كلمة مرور اختيارية (اتركها فارغة بدون كلمة مرور)',
+      save: 'حفظ',
+      permissionsUpdated: 'تم تحديث الصلاحيات بنجاح'
     },
     en: {
       appName: 'TwinSync Pro',
@@ -290,7 +321,38 @@
       chatArchived: 'Chat archived',
       chatUnarchived: 'Chat unarchived',
       chatMarkedUnread: 'Marked as unread',
-      chatMarkedRead: 'Marked as read'
+      chatMarkedRead: 'Marked as read',
+      open: 'Open',
+      quickPreview: 'Quick Preview',
+      sendToChat: 'Send to Chat...',
+      cut: 'Cut',
+      copy: 'Copy',
+      paste: 'Paste Here',
+      rename: 'Rename',
+      deleteItem: 'Delete to Trash',
+      confirmDeleteItem: 'Move this item to Trash?',
+      properties: 'Properties',
+      permissions: 'Permissions & Password',
+      uploadFilesSelected: 'files selected',
+      uploading: 'Uploading...',
+      renamed: 'Renamed successfully',
+      deletedToTrash: 'Moved to Trash',
+      pasted: 'Pasted successfully',
+      copiedToClipboard: 'Copied — open target folder and tap Paste',
+      cutToClipboard: 'Cut — open target folder and tap Paste',
+      refresh: 'Refresh',
+      chooseChat: 'Choose Chat',
+      sentToChat: 'Sent to chat',
+      owner: 'Owner',
+      sizeLabel: 'Size',
+      pathLabel: 'Path',
+      moreOptions: 'Options',
+      permMode: 'Permission Mode',
+      permPublic: 'Public (Everyone)',
+      permPrivate: 'Private (Only Me)',
+      folderPasswordLabel: 'Optional password (leave blank for none)',
+      save: 'Save',
+      permissionsUpdated: 'Permissions updated'
     }
   };
 
@@ -330,6 +392,7 @@
     vaultPath: '',
     vaultItems: [],
     vaultSearchQuery: '',
+    vaultClipboard: null,
     ws: null,
     wsReconnectTimer: null,
     mediaRecorder: null,
@@ -607,6 +670,8 @@
     document.getElementById('btn-rec-send').textContent = t('send');
     document.getElementById('thread-empty-desc').textContent = t('selectConvEmpty');
     document.getElementById('btn-vault-new-folder').title = t('newFolder');
+    const pasteBtn = document.getElementById('btn-vault-paste');
+    if (pasteBtn) pasteBtn.title = t('paste');
   }
 
   function readInitialParams() {
@@ -2616,8 +2681,14 @@
     }
   }
 
-  function openChatFileCaptionModal(file) {
-    if (!file || !state.activeConvId) return;
+  function openChatFileCaptionModal(fileOrFiles) {
+    const files = Array.isArray(fileOrFiles)
+      ? fileOrFiles
+      : (fileOrFiles && typeof fileOrFiles.length === 'number' && !(fileOrFiles instanceof File))
+        ? Array.from(fileOrFiles)
+        : (fileOrFiles ? [fileOrFiles] : []);
+    if (files.length === 0 || !state.activeConvId) return;
+
     const wrap = document.createElement('form');
     wrap.style.display = 'flex';
     wrap.style.flexDirection = 'column';
@@ -2625,7 +2696,17 @@
 
     const info = document.createElement('div');
     info.className = 'att-card';
-    info.innerHTML = `<div class="att-name">📄 ${escapeHtml(file.name)}</div><div class="att-meta">${escapeHtml(formatBytes(file.size))}</div>`;
+    if (files.length === 1) {
+      info.innerHTML = `<div class="att-name">📄 ${escapeHtml(files[0].name)}</div><div class="att-meta">${escapeHtml(formatBytes(files[0].size))}</div>`;
+    } else {
+      const totalSize = files.reduce((acc, f) => acc + (Number(f.size) || 0), 0);
+      const listHtml = files
+        .slice(0, 8)
+        .map((f) => `<div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">• ${escapeHtml(f.name)} (${escapeHtml(formatBytes(f.size))})</div>`)
+        .join('');
+      const moreHtml = files.length > 8 ? `<div class="muted" style="font-size:12px;">+${files.length - 8} ...</div>` : '';
+      info.innerHTML = `<div class="att-name">📎 ${files.length} ${escapeHtml(t('uploadFilesSelected'))}</div><div class="att-meta">${escapeHtml(formatBytes(totalSize))}</div>${listHtml}${moreHtml}`;
+    }
     wrap.appendChild(info);
 
     const capInput = document.createElement('input');
@@ -2657,15 +2738,21 @@
     wrap.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const caption = capInput.value.trim();
-      closeModal();
-      const form = new FormData();
-      form.append('conversationId', state.activeConvId);
-      form.append('caption', caption);
-      if (state.replyTo) form.append('replyToId', state.replyTo.id);
-      form.append('file', file, file.name);
+      const convId = state.activeConvId;
+      const replyToId = state.replyTo ? state.replyTo.id : '';
       setReplyTo(null);
+      closeModal();
+      showToast(t('uploading'));
       try {
-        await apiFetch('/api/chat/upload', { method: 'POST', body: form });
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const form = new FormData();
+          form.append('conversationId', convId);
+          if (i === 0 && caption) form.append('caption', caption);
+          if (i === 0 && replyToId) form.append('replyToId', replyToId);
+          form.append('file', f, f.name || ('upload_' + Date.now()));
+          await apiFetch('/api/chat/upload', { method: 'POST', body: form });
+        }
         await loadMessages({ scrollToBottom: true });
         await refreshBootstrap();
       } catch (err) {
@@ -2974,6 +3061,374 @@
     });
   }
 
+  function updateVaultPasteButton() {
+    const pasteBtn = document.getElementById('btn-vault-paste');
+    if (!pasteBtn) return;
+    if (state.vaultClipboard && Array.isArray(state.vaultClipboard.paths) && state.vaultClipboard.paths.length > 0) {
+      pasteBtn.classList.remove('hidden');
+    } else {
+      pasteBtn.classList.add('hidden');
+    }
+  }
+
+  function openVaultRenameModal(item) {
+    if (!item) return;
+    const wrap = document.createElement('form');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '10px';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'input';
+    input.value = item.name || '';
+    wrap.appendChild(input);
+
+    const btnRow = document.createElement('div');
+    btnRow.style.display = 'flex';
+    btnRow.style.gap = '8px';
+    btnRow.style.justifyContent = 'flex-end';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-ghost btn-sm';
+    cancelBtn.textContent = t('cancel');
+    cancelBtn.addEventListener('click', () => closeModal());
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'submit';
+    okBtn.className = 'btn btn-primary btn-sm';
+    okBtn.textContent = t('save');
+
+    btnRow.appendChild(cancelBtn);
+    btnRow.appendChild(okBtn);
+    wrap.appendChild(btnRow);
+
+    wrap.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const newName = input.value.trim();
+      if (!newName || newName === item.name) {
+        closeModal();
+        return;
+      }
+      try {
+        await apiFetch('/api/vault/rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ relPath: item.rel_path, newName })
+        });
+        closeModal();
+        showToast(t('renamed'));
+        await loadVaultList(state.vaultPath);
+      } catch (err) {
+        if (err.data && err.data.code === 'LOCKED') {
+          closeModal();
+          const blockRel = (err.data.blockingAncestor && err.data.blockingAncestor.relPath) || item.rel_path;
+          promptVaultUnlock(blockRel, () => openVaultRenameModal(item));
+        } else {
+          showToast(err.message);
+        }
+      }
+    });
+
+    openModal(t('rename'), wrap);
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 30);
+  }
+
+  function confirmDeleteVaultItem(item) {
+    if (!item) return;
+    openConfirmActionModal(
+      t('deleteItem'),
+      t('confirmDeleteItem') + ' (' + item.name + ')',
+      t('deleteItem'),
+      true,
+      async () => {
+        await apiFetch('/api/vault/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ relPath: item.rel_path })
+        });
+        showToast(t('deletedToTrash'));
+        await loadVaultList(state.vaultPath);
+      }
+    );
+  }
+
+  async function pasteVaultClipboard(targetDirPath) {
+    if (!state.vaultClipboard || !Array.isArray(state.vaultClipboard.paths) || state.vaultClipboard.paths.length === 0) {
+      return;
+    }
+    const target = targetDirPath !== undefined ? targetDirPath : (state.vaultPath || '');
+    try {
+      await apiFetch('/api/vault/move-or-copy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          op: state.vaultClipboard.op,
+          sourcePaths: state.vaultClipboard.paths,
+          targetParentPath: target,
+          conflictStrategy: 'keep_both'
+        })
+      });
+      if (state.vaultClipboard.op === 'cut') {
+        state.vaultClipboard = null;
+        updateVaultPasteButton();
+      }
+      showToast(t('pasted'));
+      await loadVaultList(state.vaultPath);
+    } catch (err) {
+      if (err.data && err.data.code === 'LOCKED') {
+        const blockRel = (err.data.blockingAncestor && err.data.blockingAncestor.relPath) || target;
+        promptVaultUnlock(blockRel, () => pasteVaultClipboard(target));
+      } else {
+        showToast(err.message);
+      }
+    }
+  }
+
+  function openSendVaultToChatModal(item) {
+    if (!item) return;
+    const wrap = document.createElement('div');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '8px';
+
+    if (!state.conversations || state.conversations.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = t('emptyChats');
+      wrap.appendChild(p);
+      openModal(t('chooseChat'), wrap);
+      return;
+    }
+
+    for (const conv of state.conversations) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'list-item';
+      btn.style.width = '100%';
+      btn.style.textAlign = 'start';
+      btn.innerHTML = `<span class="item-title">${escapeHtml(getConvTitle(conv))}</span>`;
+      btn.addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/chat/share-vault', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              relPath: item.rel_path,
+              conversationId: conv.id,
+              mode: 'vault_link'
+            })
+          });
+          closeModal();
+          showToast(t('sentToChat'));
+          await refreshBootstrap();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+      wrap.appendChild(btn);
+    }
+
+    openModal(t('chooseChat'), wrap);
+  }
+
+  async function openVaultPropertiesModal(item) {
+    if (!item) return;
+    try {
+      const res = await apiFetch('/api/vault/properties?path=' + encodeURIComponent(item.rel_path));
+      const n = res.node || item;
+      const wrap = document.createElement('div');
+      wrap.style.display = 'flex';
+      wrap.style.flexDirection = 'column';
+      wrap.style.gap = '8px';
+      wrap.innerHTML = `
+        <div class="att-card">
+          <div class="att-name">${n.is_dir ? '📁' : '📄'} ${escapeHtml(n.name)}</div>
+          <div class="att-meta">${escapeHtml(t('pathLabel'))}: /${escapeHtml(n.rel_path)}</div>
+          <div class="att-meta">${escapeHtml(t('owner'))}: ${escapeHtml(res.ownerName || '—')}</div>
+          ${n.is_dir ? '' : `<div class="att-meta">${escapeHtml(t('sizeLabel'))}: ${escapeHtml(formatBytes(n.size))}</div>`}
+        </div>
+      `;
+      openModal(t('properties'), wrap);
+    } catch (err) {
+      if (err.data && err.data.code === 'LOCKED') {
+        const blockRel = (err.data.blockingAncestor && err.data.blockingAncestor.relPath) || item.rel_path;
+        promptVaultUnlock(blockRel, () => openVaultPropertiesModal(item));
+      } else {
+        showToast(err.message);
+      }
+    }
+  }
+
+  function openVaultPermissionsModal(item) {
+    if (!item) return;
+    const wrap = document.createElement('form');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '10px';
+
+    const modeLabel = document.createElement('label');
+    modeLabel.className = 'field-label';
+    modeLabel.textContent = t('permMode');
+    wrap.appendChild(modeLabel);
+
+    const select = document.createElement('select');
+    select.className = 'input';
+    select.innerHTML = `
+      <option value="public">${escapeHtml(t('permPublic'))}</option>
+      <option value="private">${escapeHtml(t('permPrivate'))}</option>
+    `;
+    select.value = item.perm_mode === 'private' ? 'private' : 'public';
+    wrap.appendChild(select);
+
+    const pwLabel = document.createElement('label');
+    pwLabel.className = 'field-label';
+    pwLabel.textContent = t('folderPasswordLabel');
+    wrap.appendChild(pwLabel);
+
+    const pwInput = document.createElement('input');
+    pwInput.type = 'password';
+    pwInput.className = 'input';
+    pwInput.placeholder = t('enterPassword');
+    wrap.appendChild(pwInput);
+
+    const btn = document.createElement('button');
+    btn.type = 'submit';
+    btn.className = 'btn btn-primary';
+    btn.textContent = t('save');
+    wrap.appendChild(btn);
+
+    wrap.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        relPath: item.rel_path,
+        permMode: select.value
+      };
+      if (pwInput.value.trim()) {
+        payload.password = pwInput.value;
+      } else if (item.hasPassword || item.has_password || item.isProtected) {
+        payload.clearPassword = true;
+      }
+      try {
+        await apiFetch('/api/vault/permissions', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        closeModal();
+        showToast(t('permissionsUpdated'));
+        await loadVaultList(state.vaultPath);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    openModal(t('permissions'), wrap);
+  }
+
+  function buildVaultContextMenuNodes(item, onDone) {
+    const frag = document.createDocumentFragment();
+    const header = document.createElement('div');
+    header.className = 'ctx-conv-header';
+    header.textContent = item ? item.name : ('/' + (state.vaultPath || ''));
+    frag.appendChild(header);
+
+    const addAction = (icon, label, handler, isDanger) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-action-btn' + (isDanger ? ' danger' : '');
+      btn.innerHTML = `<span>${icon}</span><span>${escapeHtml(label)}</span>`;
+      btn.addEventListener('click', () => {
+        onDone();
+        handler();
+      });
+      frag.appendChild(btn);
+    };
+
+    if (!item) {
+      addAction('📁', t('newFolder'), openNewVaultFolderModal);
+      addAction('⬆️', t('uploadPhoto').replace('صورة', '').trim() || 'Upload', () => {
+        document.getElementById('vault-upload-input').click();
+      });
+      if (state.vaultClipboard && state.vaultClipboard.paths && state.vaultClipboard.paths.length > 0) {
+        addAction('📋', t('paste'), () => pasteVaultClipboard(state.vaultPath || ''));
+      }
+      addAction('↻', t('refresh'), () => loadVaultList(state.vaultPath));
+      return frag;
+    }
+
+    addAction(
+      item.is_dir ? '📂' : '👁️',
+      item.is_dir ? t('open') : t('quickPreview'),
+      () => {
+        if (item.is_dir) {
+          state.vaultSearchQuery = '';
+          document.getElementById('vault-search-input').value = '';
+          loadVaultList(item.rel_path);
+        } else {
+          openVaultFilePreview(item.rel_path);
+        }
+      }
+    );
+
+    addAction('⬇️', t('download'), () => {
+      const dlUrl = `/api/vault/download?path=${encodeURIComponent(item.rel_path)}&token=${encodeURIComponent(state.token)}`;
+      window.open(dlUrl, '_blank', 'noopener');
+    });
+
+    addAction('📤', t('sendToChat'), () => openSendVaultToChatModal(item));
+
+    const div1 = document.createElement('div');
+    div1.className = 'ctx-divider';
+    frag.appendChild(div1);
+
+    addAction('✂️', t('cut'), () => {
+      state.vaultClipboard = { op: 'cut', paths: [item.rel_path] };
+      updateVaultPasteButton();
+      showToast(t('cutToClipboard'));
+    });
+
+    addAction('📄', t('copy'), () => {
+      state.vaultClipboard = { op: 'copy', paths: [item.rel_path] };
+      updateVaultPasteButton();
+      showToast(t('copiedToClipboard'));
+    });
+
+    if (item.is_dir && state.vaultClipboard && state.vaultClipboard.paths && state.vaultClipboard.paths.length > 0) {
+      addAction('📋', t('paste'), () => pasteVaultClipboard(item.rel_path));
+    }
+
+    addAction('✏️', t('rename'), () => openVaultRenameModal(item));
+    addAction('🗑️', t('deleteItem'), () => confirmDeleteVaultItem(item), true);
+
+    const div2 = document.createElement('div');
+    div2.className = 'ctx-divider';
+    frag.appendChild(div2);
+
+    if (item.owner_uuid === (state.identity && state.identity.uuid)) {
+      addAction('🔐', t('permissions'), () => openVaultPermissionsModal(item));
+    }
+    addAction('ℹ️', t('properties'), () => openVaultPropertiesModal(item));
+
+    return frag;
+  }
+
+  function openVaultDesktopContextMenu(coords, item) {
+    closeContextOverlays();
+    const menu = document.getElementById('msg-context-menu');
+    menu.appendChild(buildVaultContextMenuNodes(item, closeContextOverlays));
+    menu.classList.remove('hidden');
+    positionFloatingMenu(menu, coords);
+  }
+
+  function openVaultMobileBottomSheet(item) {
+    openBottomSheetWithNodes(buildVaultContextMenuNodes(item, closeContextOverlays));
+  }
+
   function renderVaultItems() {
     const listEl = document.getElementById('vault-list');
     if (!state.vaultItems || state.vaultItems.length === 0) {
@@ -2989,7 +3444,7 @@
       const sub = item.is_dir ? t('folderLabel') : formatBytes(item.size);
       const dlHref = `/api/vault/download?path=${encodeURIComponent(item.rel_path)}&token=${encodeURIComponent(state.token)}`;
 
-      return `<div class="list-item" data-rel-path="${escapeHtml(item.rel_path)}" data-is-dir="${item.is_dir ? '1' : '0'}">
+      return `<div class="list-item vault-item-row" data-rel-path="${escapeHtml(item.rel_path)}" data-is-dir="${item.is_dir ? '1' : '0'}">
         <div class="avatar sm">${icon}</div>
         <div class="item-body">
           <div class="item-top">
@@ -3000,6 +3455,7 @@
         </div>
         <div class="vault-row-actions">
           <a class="icon-btn sm js-vault-dl" href="${dlHref}" target="_blank" rel="noopener" title="${escapeHtml(t('download'))}">⬇</a>
+          <button class="icon-btn sm js-vault-more" type="button" title="${escapeHtml(t('moreOptions'))}">⋮</button>
         </div>
       </div>`;
     }).join('');
@@ -3009,9 +3465,44 @@
     });
 
     listEl.querySelectorAll('[data-rel-path]').forEach((el) => {
+      const rel = el.getAttribute('data-rel-path');
+      const isDir = el.getAttribute('data-is-dir') === '1';
+      const item = state.vaultItems.find((it) => it.rel_path === rel);
+
+      let startX = 0;
+      let startY = 0;
+      let longPressTimer = null;
+      let longPressFired = false;
+      let suppressClickUntil = 0;
+
+      const cancelLongPress = () => {
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+      };
+
+      const openMenuAt = (coords) => {
+        if (!item) return;
+        if (window.innerWidth >= 768 && coords) {
+          openVaultDesktopContextMenu(coords, item);
+        } else {
+          openVaultMobileBottomSheet(item);
+        }
+      };
+
+      const moreBtn = el.querySelector('.js-vault-more');
+      if (moreBtn) {
+        moreBtn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const rect = moreBtn.getBoundingClientRect();
+          openMenuAt({ x: rect.left, y: rect.bottom + 4 });
+        });
+      }
+
       el.addEventListener('click', () => {
-        const rel = el.getAttribute('data-rel-path');
-        const isDir = el.getAttribute('data-is-dir') === '1';
+        if (suppressClickUntil > Date.now()) return;
         if (isDir) {
           state.vaultSearchQuery = '';
           document.getElementById('vault-search-input').value = '';
@@ -3019,6 +3510,59 @@
         } else {
           openVaultFilePreview(rel);
         }
+      });
+
+      el.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (Date.now() - state.lastTouchTime < 900) return;
+        openMenuAt({ x: ev.clientX, y: ev.clientY });
+      });
+
+      el.addEventListener('touchstart', (ev) => {
+        if (ev.touches.length !== 1 || ev.target.closest('.vault-row-actions')) {
+          cancelLongPress();
+          return;
+        }
+        state.lastTouchTime = Date.now();
+        startX = ev.touches[0].clientX;
+        startY = ev.touches[0].clientY;
+        longPressFired = false;
+
+        cancelLongPress();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          longPressFired = true;
+          suppressClickUntil = Date.now() + 900;
+          state.lastTouchTime = Date.now();
+          if (navigator.vibrate) navigator.vibrate(15);
+          openMenuAt({ x: startX, y: startY });
+        }, 500);
+      }, { passive: true });
+
+      el.addEventListener('touchmove', (ev) => {
+        if (ev.touches.length !== 1) {
+          cancelLongPress();
+          return;
+        }
+        const dx = ev.touches[0].clientX - startX;
+        const dy = ev.touches[0].clientY - startY;
+        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+          cancelLongPress();
+        }
+      }, { passive: true });
+
+      el.addEventListener('touchend', (ev) => {
+        state.lastTouchTime = Date.now();
+        cancelLongPress();
+        if (longPressFired) {
+          suppressClickUntil = Date.now() + 900;
+          ev.preventDefault();
+        }
+      }, { passive: false });
+
+      el.addEventListener('touchcancel', () => {
+        cancelLongPress();
       });
     });
   }
@@ -3184,13 +3728,22 @@
     }
   }
 
-  async function handleVaultUpload(file) {
-    if (!file) return;
-    const form = new FormData();
-    form.append('targetParentPath', state.vaultPath || '');
-    form.append('conflictStrategy', 'keep_both');
-    form.append('file', file, file.name);
+  async function handleVaultUpload(fileOrFiles) {
+    const files = Array.isArray(fileOrFiles)
+      ? fileOrFiles
+      : (fileOrFiles && typeof fileOrFiles.length === 'number' && !(fileOrFiles instanceof File))
+        ? Array.from(fileOrFiles)
+        : (fileOrFiles ? [fileOrFiles] : []);
+    if (files.length === 0) return;
+    showToast(t('uploading'));
     try {
+      const form = new FormData();
+      form.append('targetParentPath', state.vaultPath || '');
+      form.append('conflictStrategy', 'keep_both');
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        form.append('files', f, f.name || ('upload_' + Date.now()));
+      }
       await apiFetch('/api/vault/upload', { method: 'POST', body: form });
       showToast(t('uploaded'));
       await loadVaultList(state.vaultPath);
@@ -3428,13 +3981,22 @@
       state.typingStopTimer = setTimeout(() => emitTypingStatus(false), 2000);
     });
 
+    const isAndroidBrowser = /Android/i.test(navigator.userAgent || '');
+    const chatFileInputEl = document.getElementById('chat-file-input');
+    const vaultUploadInputEl = document.getElementById('vault-upload-input');
+    if (isAndroidBrowser) {
+      const androidAllFilesAccept = 'application/octet-stream,application/*,text/*,image/*,video/*,audio/*';
+      if (chatFileInputEl) chatFileInputEl.setAttribute('accept', androidAllFilesAccept);
+      if (vaultUploadInputEl) vaultUploadInputEl.setAttribute('accept', androidAllFilesAccept);
+    }
+
     document.getElementById('btn-attach-file').addEventListener('click', () => {
       document.getElementById('chat-file-input').click();
     });
     document.getElementById('chat-file-input').addEventListener('change', (ev) => {
-      const file = ev.target.files && ev.target.files[0];
+      const files = Array.from(ev.target.files || []);
       ev.target.value = '';
-      if (file) openChatFileCaptionModal(file);
+      if (files.length > 0) openChatFileCaptionModal(files);
     });
 
     document.getElementById('btn-voice-rec').addEventListener('click', startVoiceRecording);
@@ -3446,14 +4008,28 @@
       state.vaultSearchQuery = ev.target.value;
       loadVaultList(state.vaultPath);
     });
+    document.getElementById('btn-vault-paste').addEventListener('click', () => {
+      pasteVaultClipboard(state.vaultPath || '');
+    });
     document.getElementById('btn-vault-new-folder').addEventListener('click', openNewVaultFolderModal);
     document.getElementById('btn-vault-upload').addEventListener('click', () => {
       document.getElementById('vault-upload-input').click();
     });
     document.getElementById('vault-upload-input').addEventListener('change', (ev) => {
-      const file = ev.target.files && ev.target.files[0];
+      const files = Array.from(ev.target.files || []);
       ev.target.value = '';
-      if (file) handleVaultUpload(file);
+      if (files.length > 0) handleVaultUpload(files);
+    });
+    document.getElementById('vault-list').addEventListener('contextmenu', (ev) => {
+      if (ev.target.closest('[data-rel-path]')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (Date.now() - state.lastTouchTime < 900) return;
+      if (window.innerWidth >= 768) {
+        openVaultDesktopContextMenu({ x: ev.clientX, y: ev.clientY }, null);
+      } else {
+        openVaultMobileBottomSheet(null);
+      }
     });
 
     // Global overlays & modals close handlers
@@ -3466,7 +4042,7 @@
     });
     document.addEventListener('click', (ev) => {
       const menu = document.getElementById('msg-context-menu');
-      if (!menu.classList.contains('hidden') && !menu.contains(ev.target) && !ev.target.closest('.msg-chevron-btn')) {
+      if (!menu.classList.contains('hidden') && !menu.contains(ev.target) && !ev.target.closest('.msg-chevron-btn') && !ev.target.closest('.js-vault-more')) {
         closeContextOverlays();
       }
     });
