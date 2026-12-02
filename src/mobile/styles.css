@@ -2083,3 +2083,120 @@ html, body {
     display: inline-flex;
   }
 }
+
+/* Upload Progress Bar + Multi-Select Batch Bar & Checkboxes */
+.upload-progress-bar {
+  padding: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upload-progress-bar.hidden {
+  display: none !important;
+}
+
+.upload-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.upload-progress-meta span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), #6366f1);
+  transition: width 0.15s ease-out;
+}
+
+.vault-batch-bar {
+  padding: 8px 12px;
+  background: var(--primary-soft);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vault-batch-bar.hidden {
+  display: none !important;
+}
+
+.vault-batch-count {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.vault-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn-xs {
+  padding: 6px 10px;
+  font-size: 12px;
+  min-height: 34px;
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #fff;
+  border-color: transparent;
+}
+
+#btn-vault-select.is-active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
+.vault-check {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 2px solid var(--border);
+  background: var(--surface);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.vault-check.checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.vault-item-row.selected {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}

@@ -419,9 +419,18 @@ class MobileServer extends EventEmitter {
       next();
     });
 
+    const rawMultipart = express.raw({ type: 'multipart/form-data', limit: '500mb' });
+    const rawOctet = express.raw({ type: 'application/octet-stream', limit: '500mb' });
     app.use(express.json({ limit: '50mb' }));
-    app.use(express.raw({ type: 'multipart/form-data', limit: '250mb' }));
-    app.use(express.raw({ type: 'application/octet-stream', limit: '250mb' }));
+    app.use((req, res, next) => {
+      if (req.path === '/api/vault/upload-stream' || req.path === '/api/chat/upload-stream') {
+        return next();
+      }
+      return rawMultipart(req, res, (err) => {
+        if (err) return next(err);
+        return rawOctet(req, res, next);
+      });
+    });
 
     // Static Desktop Web Bundle & Smart Routing (/desktop + /)
     app.use(
@@ -1223,6 +1232,99 @@ class MobileServer extends EventEmitter {
       }
     });
 
+    app.post('/api/chat/upload-stream', async (req, res) => {
+      const tempDir = path.join(os.tmpdir(), 'ts_chat_st_' + crypto.randomBytes(4).toString('hex'));
+      try {
+        req.setTimeout(0);
+        res.setTimeout(0);
+        const actorUuid = req.session.uuid;
+        const conversationId = String(req.headers['x-conversation-id'] || req.query.conversationId || '');
+        const rawCaption = req.headers['x-caption'] ?? req.query.caption ?? '';
+        const caption = req.headers['x-caption'] !== undefined ? decodeURIComponent(String(rawCaption)) : String(rawCaption || '');
+        const replyToId = req.headers['x-reply-to-id'] || req.query.replyToId || null;
+        const isVoice = String(req.headers['x-is-voice'] || req.query.isVoice || '') === '1' || String(req.headers['x-is-voice'] || req.query.isVoice || '') === 'true';
+        const durationMs = Number(req.headers['x-duration-ms'] || req.query.durationMs) || 0;
+        const shouldSend = String(req.headers['x-send-message'] ?? req.query.sendMessage ?? 'true') !== 'false';
+
+        if (conversationId && shouldSend && !this.db.isConversationMember(conversationId, actorUuid)) {
+          req.resume();
+          return res.status(403).json({
+            ok: false,
+            code: 'FORBIDDEN',
+            error: 'Not a member of this conversation'
+          });
+        }
+
+        const rawName = req.headers['x-file-name'] || req.query.fileName || `upload_${Date.now()}.bin`;
+        const decodedName = sanitizeFileName(path.basename(decodeURIComponent(String(rawName))));
+        const mime = req.headers['x-file-mime'] ? decodeURIComponent(String(req.headers['x-file-mime'])) : guessMime(decodedName);
+
+        fs.mkdirSync(tempDir, { recursive: true });
+        const tempFile = path.join(tempDir, decodedName);
+
+        await new Promise((resolve, reject) => {
+          const ws = fs.createWriteStream(tempFile);
+          let aborted = false;
+          req.on('aborted', () => {
+            aborted = true;
+            ws.destroy();
+            reject(new Error('Upload aborted'));
+          });
+          req.on('error', (err) => {
+            ws.destroy();
+            reject(err);
+          });
+          ws.on('error', reject);
+          ws.on('finish', () => {
+            if (!aborted) resolve();
+          });
+          req.pipe(ws);
+        });
+
+        const att = await this.sandboxManager.saveStreamedFileAsChatBlob({
+          filePath: tempFile,
+          fileName: decodedName,
+          mime
+        });
+        if (isVoice || String(att.mime).startsWith('audio/')) {
+          att.durationMs = durationMs;
+        }
+
+        let message = null;
+        const sentMessages = [];
+        if (conversationId && shouldSend) {
+          const msgType = isVoice
+            ? 'voice'
+            : (String(att.mime || '').startsWith('image/') ? 'image' : 'file');
+          message = await this.meshNetwork.sendChatMessage({
+            conversationId,
+            type: msgType,
+            body: caption,
+            attachment: att,
+            replyToId: replyToId || null,
+            actorUuid
+          });
+          sentMessages.push(message);
+        }
+
+        res.json({
+          ok: true,
+          attachment: att,
+          attachments: [att],
+          message,
+          messages: sentMessages
+        });
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(500).json({ ok: false, error: err.message });
+        }
+      } finally {
+        if (fs.existsSync(tempDir)) {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }
+    });
+
     app.get('/api/blobs/:blobId/:fileName', async (req, res) => {
       try {
         const blobId = sanitizeFileName(req.params.blobId);
@@ -1675,6 +1777,179 @@ class MobileServer extends EventEmitter {
       }
     });
 
+    app.post('/api/vault/check-conflicts', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        const { targetParentPath = '', names = [] } = req.body || {};
+        const parentRel = normalizeRelPath(targetParentPath || '');
+        if (parentRel) {
+          const acl = this.meshNetwork.computeEffectiveAcl(
+            parentRel,
+            actorUuid,
+            req.session.unlockedSet
+          );
+          if (!acl.canWrite) {
+            return res.status(403).json({
+              ok: false,
+              code: acl.canRead ? 'FORBIDDEN' : 'LOCKED',
+              blockingAncestor: acl.blockingAncestor,
+              error: 'No write permission on target folder'
+            });
+          }
+        }
+        const existingLower = this.sandboxManager._getExistingChildNamesLower(parentRel);
+        const conflicts = [];
+        for (const rawName of Array.isArray(names) ? names : []) {
+          const clean = sanitizeFileName(path.basename(String(rawName || '')));
+          if (!clean) continue;
+          if (existingLower.has(clean.toLowerCase())) {
+            const existingRelPath = parentRel ? `${parentRel}/${clean}` : clean;
+            const node = this.db.getVaultNode(existingRelPath);
+            conflicts.push({
+              name: clean,
+              existingRelPath,
+              isDir: Boolean(node?.is_dir)
+            });
+          }
+        }
+        res.json({ ok: true, conflict: conflicts.length > 0, conflicts });
+      } catch (err) {
+        sendCodedVaultError(res, err);
+      }
+    });
+
+    app.post('/api/vault/ensure-folder', async (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        const { targetParentPath = '', folderRelPath = '' } = req.body || {};
+        const baseRel = normalizeRelPath(targetParentPath || '');
+        if (baseRel) {
+          const acl = this.meshNetwork.computeEffectiveAcl(
+            baseRel,
+            actorUuid,
+            req.session.unlockedSet
+          );
+          if (!acl.canWrite) {
+            return res.status(403).json({
+              ok: false,
+              code: acl.canRead ? 'FORBIDDEN' : 'LOCKED',
+              blockingAncestor: acl.blockingAncestor,
+              error: 'No write permission on target folder'
+            });
+          }
+        }
+        const segments = normalizeRelPath(folderRelPath || '').split('/').filter(Boolean);
+        let cur = baseRel;
+        for (const seg of segments) {
+          const safeSeg = sanitizeFileName(seg);
+          cur = cur ? `${cur}/${safeSeg}` : safeSeg;
+          await this.sandboxManager._upsertAndBroadcastFolder(cur, actorUuid);
+        }
+        res.json({ ok: true, relPath: cur });
+      } catch (err) {
+        sendCodedVaultError(res, err);
+      }
+    });
+
+    app.post('/api/vault/upload-stream', async (req, res) => {
+      const tempDir = path.join(os.tmpdir(), 'ts_v_st_' + crypto.randomBytes(4).toString('hex'));
+      try {
+        req.setTimeout(0);
+        res.setTimeout(0);
+        const actorUuid = req.session.uuid;
+        const rawParent = req.headers['x-target-parent-path'] ?? req.query.targetParentPath ?? '';
+        const baseParentPath = normalizeRelPath(
+          req.headers['x-target-parent-path'] !== undefined
+            ? decodeURIComponent(String(rawParent))
+            : String(rawParent || '')
+        );
+        const rawRelSubDir = req.headers['x-relative-dir'] ?? req.query.relativeDir ?? '';
+        const relSubDir = normalizeRelPath(
+          req.headers['x-relative-dir'] !== undefined
+            ? decodeURIComponent(String(rawRelSubDir))
+            : String(rawRelSubDir || '')
+        );
+        const conflictStrategy = String(req.headers['x-conflict-strategy'] || req.query.conflictStrategy || 'keep_both');
+        const rawName = req.headers['x-file-name'] || req.query.fileName || `upload_${Date.now()}.bin`;
+        const safeName = sanitizeFileName(path.basename(decodeURIComponent(String(rawName))));
+
+        if (baseParentPath) {
+          const acl = this.meshNetwork.computeEffectiveAcl(
+            baseParentPath,
+            actorUuid,
+            req.session.unlockedSet
+          );
+          if (!acl.canWrite) {
+            req.resume();
+            return res.status(403).json({
+              ok: false,
+              code: acl.canRead ? 'FORBIDDEN' : 'LOCKED',
+              blockingAncestor: acl.blockingAncestor,
+              error: 'No write permission on target folder'
+            });
+          }
+        }
+
+        let targetParentPath = baseParentPath;
+        if (relSubDir) {
+          const subSegments = relSubDir.split('/').filter(Boolean);
+          for (const seg of subSegments) {
+            const safeSeg = sanitizeFileName(seg);
+            targetParentPath = targetParentPath ? `${targetParentPath}/${safeSeg}` : safeSeg;
+            await this.sandboxManager._upsertAndBroadcastFolder(targetParentPath, actorUuid);
+          }
+        }
+
+        fs.mkdirSync(tempDir, { recursive: true });
+        const tempFile = path.join(tempDir, safeName);
+
+        await new Promise((resolve, reject) => {
+          const ws = fs.createWriteStream(tempFile);
+          let aborted = false;
+          req.on('aborted', () => {
+            aborted = true;
+            ws.destroy();
+            reject(new Error('Upload aborted'));
+          });
+          req.on('error', (err) => {
+            ws.destroy();
+            reject(err);
+          });
+          ws.on('error', reject);
+          ws.on('finish', () => {
+            if (!aborted) resolve();
+          });
+          req.pipe(ws);
+        });
+
+        const result = await this.sandboxManager.importOsPathsToVault(
+          [tempFile],
+          targetParentPath,
+          conflictStrategy,
+          actorUuid,
+          req.session.unlockedSet
+        );
+        if (!result.ok) {
+          if (result.code === 'LOCKED' || result.code === 'FORBIDDEN') {
+            return res.status(403).json(result);
+          }
+          if (result.conflict) {
+            return res.status(409).json(result);
+          }
+          return res.status(400).json(result);
+        }
+        res.json(result);
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(500).json({ ok: false, error: err.message });
+        }
+      } finally {
+        if (fs.existsSync(tempDir)) {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }
+    });
+
     app.post('/api/vault/delete', (req, res) => {
       try {
         const actorUuid = req.session.uuid;
@@ -1685,6 +1960,37 @@ class MobileServer extends EventEmitter {
           req.session.unlockedSet
         );
         res.json({ ok: true, trashItem });
+      } catch (err) {
+        sendCodedVaultError(res, err);
+      }
+    });
+
+    app.post('/api/vault/delete-many', (req, res) => {
+      try {
+        const actorUuid = req.session.uuid;
+        const { relPaths = [] } = req.body || {};
+        const list = Array.isArray(relPaths) ? relPaths : [];
+        const deleted = [];
+        const errors = [];
+        for (const rel of list) {
+          try {
+            const trashItem = this.meshNetwork.deleteToTrash(
+              rel || '',
+              actorUuid,
+              req.session.unlockedSet
+            );
+            deleted.push({ relPath: rel, trashItem });
+          } catch (err) {
+            if (err && (err.code === 'FILE_LOCKED_LIVE_EDIT' || err.code === 'LOCKED')) {
+              return sendCodedVaultError(res, err);
+            }
+            errors.push({ relPath: rel, code: err?.code || 'ERROR', error: err?.message || 'Delete failed' });
+          }
+        }
+        if (deleted.length === 0 && errors.length > 0) {
+          return res.status(400).json({ ok: false, code: errors[0].code, error: errors[0].error, errors });
+        }
+        res.json({ ok: true, deleted, errors });
       } catch (err) {
         sendCodedVaultError(res, err);
       }
@@ -1715,9 +2021,21 @@ class MobileServer extends EventEmitter {
           ? hostId
           : this.db.getPeer(node.owner_uuid);
         const auditLogs = this.db.getAuditLogs({ targetPath: norm, limit: 50 });
+        const dirStats = node.is_dir && typeof this.db.getVaultSubtreeStats === 'function'
+          ? this.db.getVaultSubtreeStats(norm)
+          : null;
+        const pubNode = sanitizeNodeForPublic(node);
+        if (dirStats) {
+          pubNode.subtreeSize = dirStats.totalSize;
+          pubNode.fileCount = dirStats.fileCount;
+          pubNode.folderCount = dirStats.folderCount;
+        }
         res.json({
           ok: true,
-          node: sanitizeNodeForPublic(node),
+          node: pubNode,
+          subtreeSize: dirStats ? dirStats.totalSize : node.size || 0,
+          fileCount: dirStats ? dirStats.fileCount : 0,
+          folderCount: dirStats ? dirStats.folderCount : 0,
           ownerName: owner?.display_name || owner?.name || node.owner_name || '',
           effectiveAcl: acl,
           auditLogs
@@ -1904,6 +2222,8 @@ class MobileServer extends EventEmitter {
     this._stopping = false;
     this.app = this._buildApp();
     this.server = http.createServer(this.app);
+    this.server.requestTimeout = 0;
+    this.server.timeout = 0;
     this.wss = new WebSocketServer({ noServer: true });
 
     this.server.on('upgrade', (request, socket, head) => {

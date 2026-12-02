@@ -257,6 +257,71 @@ function canViewTrashItem(trashItem, actorUuid, unlockedSet = null) {
   return evaluateAclChain(chainNodes, actorUuid, unlockedSet).canRead;
 }
 
+function toWinLongPath(p) {
+  if (process.platform !== 'win32' || !p) return p;
+  const resolved = path.resolve(p);
+  if (resolved.length < 240 || resolved.startsWith('\\\\?\\')) return resolved;
+  if (resolved.startsWith('\\\\')) return `\\\\?\\UNC\\${resolved.slice(2)}`;
+  return `\\\\?\\${resolved}`;
+}
+
+function clearReadOnlyRecursive(targetPath) {
+  try {
+    const lp = toWinLongPath(targetPath);
+    const st = fs.lstatSync(lp);
+    try {
+      fs.chmodSync(lp, st.isDirectory() ? 0o777 : 0o666);
+    } catch (_) {}
+    if (st.isDirectory()) {
+      for (const ent of fs.readdirSync(lp)) {
+        clearReadOnlyRecursive(path.join(targetPath, ent));
+      }
+    }
+  } catch (_) {}
+}
+
+function removeDiskPathSafe(targetPath) {
+  const lp = toWinLongPath(targetPath);
+  if (!fs.existsSync(lp)) return;
+  try {
+    fs.rmSync(lp, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES' || err.code === 'EBUSY')) {
+      clearReadOnlyRecursive(targetPath);
+      fs.rmSync(lp, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    } else {
+      throw err;
+    }
+  }
+}
+
+function moveDiskPathSafe(srcPath, destPath) {
+  const srcLp = toWinLongPath(srcPath);
+  const destLp = toWinLongPath(destPath);
+  if (!fs.existsSync(srcLp)) return;
+  fs.mkdirSync(toWinLongPath(path.dirname(destPath)), { recursive: true });
+  try {
+    fs.renameSync(srcLp, destLp);
+  } catch (err) {
+    if (
+      err &&
+      (err.code === 'EPERM' ||
+        err.code === 'EBUSY' ||
+        err.code === 'EACCES' ||
+        err.code === 'EXDEV' ||
+        err.code === 'ENOTEMPTY')
+    ) {
+      if (fs.existsSync(destLp)) {
+        removeDiskPathSafe(destPath);
+      }
+      fs.cpSync(srcLp, destLp, { recursive: true, force: true });
+      removeDiskPathSafe(srcPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
 function sha256FileSync(filePath) {
   const hash = crypto.createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
@@ -3398,8 +3463,12 @@ class MeshNetwork extends EventEmitter {
     }
 
     const children = this.db.listVaultChildren(norm);
+    const folderStatsMap = typeof this.db.getVaultChildFolderStatsMap === 'function'
+      ? this.db.getVaultChildFolderStatsMap(norm)
+      : new Map();
     const items = children.map((node) => {
       const effectiveAcl = computeEffectiveAcl(this.db, node.rel_path, actorUuid, unlockedSet);
+      const dirStats = node.is_dir ? folderStatsMap.get(node.rel_path) : null;
       return {
         ...node,
         effectiveAcl,
@@ -3410,6 +3479,9 @@ class MeshNetwork extends EventEmitter {
         canWrite: effectiveAcl.canWrite,
         canDelete: effectiveAcl.canDelete,
         canManageAcl: effectiveAcl.canManageAcl,
+        subtreeSize: node.is_dir ? (dirStats?.totalSize || 0) : Number(node.size || 0),
+        fileCount: node.is_dir ? (dirStats?.fileCount || 0) : 1,
+        folderCount: node.is_dir ? (dirStats?.folderCount || 0) : 0,
       };
     });
 
@@ -3437,12 +3509,18 @@ class MeshNetwork extends EventEmitter {
       }
       const effectiveAcl = computeEffectiveAcl(this.db, node.rel_path, actorUuid, unlockedSet);
       if (!effectiveAcl.canRead) continue;
+      const dirStats = node.is_dir && typeof this.db.getVaultSubtreeStats === 'function'
+        ? this.db.getVaultSubtreeStats(node.rel_path)
+        : null;
       matches.push({
         ...node,
         effectiveAcl,
         isProtected: effectiveAcl.isProtected,
         isLocked: false,
         hasPassword: Boolean(node.password_hash),
+        subtreeSize: node.is_dir ? (dirStats?.totalSize || 0) : Number(node.size || 0),
+        fileCount: node.is_dir ? (dirStats?.fileCount || 0) : 1,
+        folderCount: node.is_dir ? (dirStats?.folderCount || 0) : 0,
       });
     }
     return matches;
@@ -3534,7 +3612,7 @@ class MeshNetwork extends EventEmitter {
     this.suppressWatch(oldNorm, 1500);
     this.suppressWatch(newNorm, 1500);
     if (fs.existsSync(oldDisk)) {
-      fs.renameSync(oldDisk, newDisk);
+      moveDiskPathSafe(oldDisk, newDisk);
     }
 
     const updatedNodes = this.db.renameVaultNodeSubtree(oldNorm, newNorm, actorUuid);
@@ -3662,11 +3740,10 @@ class MeshNetwork extends EventEmitter {
 
       if (mode === 'move') {
         if (targetExists && conflictStrategy === 'overwrite') {
-          fs.rmSync(destDisk, { recursive: true, force: true });
+          removeDiskPathSafe(destDisk);
           this.db.deleteVaultNodeSubtree(finalRel);
         }
-        fs.mkdirSync(path.dirname(destDisk), { recursive: true });
-        fs.renameSync(srcDisk, destDisk);
+        moveDiskPathSafe(srcDisk, destDisk);
         const updatedNodes = this.db.renameVaultNodeSubtree(srcRel, finalRel, actorUuid);
         this.broadcast({
           type: 'VAULT_NODE_MOVE',
@@ -3813,7 +3890,8 @@ class MeshNetwork extends EventEmitter {
 
     const acl = computeEffectiveAcl(this.db, norm, actorUuid, unlockedSet);
     if (!acl.canDelete) {
-      throw makeCodedError('FORBIDDEN', 'No permission to delete item', {
+      const code = !acl.canRead && acl.blockingAncestor ? 'LOCKED' : 'FORBIDDEN';
+      throw makeCodedError(code, 'No permission to delete item', {
         blockingAncestor: acl.blockingAncestor,
       });
     }
@@ -3835,20 +3913,21 @@ class MeshNetwork extends EventEmitter {
         allowed_viewers: n.allowed_viewers,
       }));
 
+    const escapedNorm = norm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
     const nodesSnapshot = this.db.db
-      .prepare('SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ORDER BY rel_path ASC')
-      .all(norm, `${norm}/%`);
+      .prepare("SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\' ORDER BY rel_path ASC")
+      .all(norm, `${escapedNorm}/%`);
 
-    const totalSize = nodesSnapshot.reduce((acc, r) => acc + Number(r.size || 0), 0) || Number(node.size || 0);
+    const totalSize = nodesSnapshot.reduce((acc, r) => acc + (r.is_dir ? 0 : Number(r.size || 0)), 0) || Number(node.size || 0);
     const trashId = generateUuid();
     const trashEntryDir = safeResolvePath(this.vaultPaths.trashDir, trashId);
     const trashTarget = path.join(trashEntryDir, node.name);
     const srcDisk = safeResolvePath(this.vaultPaths.filesDir, norm);
 
-    this.suppressWatch(norm, 2000);
-    fs.mkdirSync(trashEntryDir, { recursive: true });
-    if (fs.existsSync(srcDisk)) {
-      fs.renameSync(srcDisk, trashTarget);
+    this.suppressWatch(norm, 5000);
+    fs.mkdirSync(toWinLongPath(trashEntryDir), { recursive: true });
+    if (fs.existsSync(toWinLongPath(srcDisk))) {
+      moveDiskPathSafe(srcDisk, trashTarget);
     }
 
     this.db.deleteVaultNodeSubtree(norm);
@@ -3927,14 +4006,14 @@ class MeshNetwork extends EventEmitter {
 
     const restoreDisk = safeResolvePath(this.vaultPaths.filesDir, restoreRootRel);
     this.suppressWatch(restoreRootRel, 2000);
-    fs.mkdirSync(path.dirname(restoreDisk), { recursive: true });
-    if (fs.existsSync(trashSrc)) {
-      fs.renameSync(trashSrc, restoreDisk);
+    fs.mkdirSync(toWinLongPath(path.dirname(restoreDisk)), { recursive: true });
+    if (fs.existsSync(toWinLongPath(trashSrc))) {
+      moveDiskPathSafe(trashSrc, restoreDisk);
     } else if (item.is_dir) {
-      fs.mkdirSync(restoreDisk, { recursive: true });
+      fs.mkdirSync(toWinLongPath(restoreDisk), { recursive: true });
     }
     try {
-      fs.rmSync(trashEntryDir, { recursive: true, force: true });
+      removeDiskPathSafe(trashEntryDir);
     } catch (_) {}
 
     // Ensure ancestor folder nodes exist in DB if needed

@@ -375,6 +375,15 @@
                   <button id="btn-voice-rec" class="icon-btn" type="button" title="Voice Note">🎤</button>
                   <button id="btn-send-msg" class="btn btn-primary send-btn" type="submit">➤</button>
                 </form>
+                <div id="chat-upload-progress" class="upload-progress-bar hidden">
+                  <div class="upload-progress-meta">
+                    <span id="chat-upload-label">Uploading...</span>
+                    <span id="chat-upload-pct">0%</span>
+                  </div>
+                  <div class="upload-progress-track">
+                    <div id="chat-upload-fill" class="upload-progress-fill" style="width:0%"></div>
+                  </div>
+                </div>
               </div>
             </div>
           </section>
@@ -383,10 +392,30 @@
           <section id="tab-files" class="tab-view">
             <div class="pane-toolbar">
               <input id="vault-search-input" type="search" class="input" placeholder="Search Vault..." />
+              <button id="btn-vault-select" class="btn btn-ghost btn-sm" type="button" title="Select Multiple">☑️</button>
               <button id="btn-vault-paste" class="btn btn-ghost btn-sm hidden" type="button" title="Paste">📋</button>
               <button id="btn-vault-new-folder" class="btn btn-ghost btn-sm" type="button" title="New Folder">📁+</button>
               <input id="vault-upload-input" type="file" multiple class="hidden" />
               <button id="btn-vault-upload" class="btn btn-primary btn-sm" type="button" title="Upload">⬆</button>
+            </div>
+            <div id="vault-upload-progress" class="upload-progress-bar hidden">
+              <div class="upload-progress-meta">
+                <span id="vault-upload-label">Uploading...</span>
+                <span id="vault-upload-pct">0%</span>
+              </div>
+              <div class="upload-progress-track">
+                <div id="vault-upload-fill" class="upload-progress-fill" style="width:0%"></div>
+              </div>
+            </div>
+            <div id="vault-batch-bar" class="vault-batch-bar hidden">
+              <span id="vault-batch-count" class="vault-batch-count">0</span>
+              <div class="vault-batch-actions">
+                <button id="btn-batch-all" class="btn btn-ghost btn-xs" type="button">Select All</button>
+                <button id="btn-batch-cut" class="btn btn-ghost btn-xs" type="button" title="Cut">✂️</button>
+                <button id="btn-batch-copy" class="btn btn-ghost btn-xs" type="button" title="Copy">📄</button>
+                <button id="btn-batch-delete" class="btn btn-danger btn-xs" type="button" title="Delete">🗑️</button>
+                <button id="btn-batch-cancel" class="btn btn-ghost btn-xs" type="button">✕</button>
+              </div>
             </div>
             <div id="vault-breadcrumbs" class="breadcrumbs"></div>
             <div id="vault-list" class="list-stack"></div>

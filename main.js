@@ -1202,6 +1202,35 @@ if (process.versions && process.versions.electron) {
         return { ok: true, trashItem };
       }));
 
+      ipcMain.handle('vault:deleteManyToTrash', wrapIpcHandler((relPaths) => {
+        const list = Array.isArray(relPaths) ? relPaths : [];
+        const actor = getMyUuid();
+        const deleted = [];
+        const errors = [];
+        for (const rel of list) {
+          try {
+            const trashItem = meshNetwork.deleteToTrash(rel, actor, unlockedSet);
+            deleted.push({ relPath: rel, trashItem });
+          } catch (err) {
+            if (err && (err.code === 'FILE_LOCKED_LIVE_EDIT' || err.code === 'LOCKED')) {
+              return {
+                ok: false,
+                code: err.code,
+                error: err.message,
+                blockingAncestor: err.blockingAncestor || null,
+                editors: err.editors,
+                deleted
+              };
+            }
+            errors.push({ relPath: rel, code: err?.code || 'ERROR', error: err?.message || 'Delete failed' });
+          }
+        }
+        if (deleted.length === 0 && errors.length > 0) {
+          return { ok: false, code: errors[0].code, error: errors[0].error, errors };
+        }
+        return { ok: true, deleted, errors };
+      }));
+
       ipcMain.handle('vault:openFile', wrapIpcHandler((relPath, opts) => {
         return sandboxManager.openVaultFile(relPath, {
           ...(opts || {}),
@@ -1221,6 +1250,26 @@ if (process.versions && process.versions.electron) {
       ipcMain.handle('vault:uploadFromDialog', wrapIpcHandler(async (targetParentPath) => {
         const res = await dialog.showOpenDialog(mainWindow, {
           properties: ['openFile', 'multiSelections']
+        });
+        if (res.canceled || !res.filePaths?.length) {
+          return { ok: false, canceled: true };
+        }
+        const out = await sandboxManager.importOsPathsToVault(
+          res.filePaths,
+          targetParentPath || '',
+          'prompt',
+          getMyUuid(),
+          unlockedSet
+        );
+        if (out.conflict) {
+          return { ...out, osPaths: res.filePaths };
+        }
+        return out;
+      }));
+
+      ipcMain.handle('vault:uploadFolderFromDialog', wrapIpcHandler(async (targetParentPath) => {
+        const res = await dialog.showOpenDialog(mainWindow, {
+          properties: ['openDirectory', 'multiSelections']
         });
         if (res.canceled || !res.filePaths?.length) {
           return { ok: false, canceled: true };
@@ -1298,9 +1347,18 @@ if (process.versions && process.versions.electron) {
           ? identity
           : db.getPeer(node.owner_uuid);
         const auditLogs = db.getAuditLogs({ targetPath: norm, limit: 50 });
+        const dirStats = node.is_dir && typeof db.getVaultSubtreeStats === 'function'
+          ? db.getVaultSubtreeStats(norm)
+          : null;
+        const pubNode = sanitizeNodeForPublic(node);
+        if (dirStats) {
+          pubNode.subtreeSize = dirStats.totalSize;
+          pubNode.fileCount = dirStats.fileCount;
+          pubNode.folderCount = dirStats.folderCount;
+        }
         return {
           ok: true,
-          node: sanitizeNodeForPublic(node),
+          node: pubNode,
           ownerName: owner?.display_name || node.owner_name || '',
           effectiveAcl: acl,
           auditLogs
@@ -1398,6 +1456,10 @@ if (process.versions && process.versions.electron) {
           sandboxManager.onRemoteFileUpdated(payload.relPath, payload.editorName || 'Peer');
         }
         sendToRenderer('vault:remote-updated', payload);
+      });
+
+      sandboxManager.on('vault:upload-progress', (payload) => {
+        sendToRenderer('vault:upload-progress', payload);
       });
 
       sandboxManager.on('sandbox:conflict-saved', (payload) => {

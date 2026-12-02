@@ -44,7 +44,11 @@ import {
   Users,
   CheckCircle2,
   SlidersHorizontal,
-  MoreVertical
+  MoreVertical,
+  CheckSquare,
+  Square,
+  Check,
+  FolderUp
 } from 'lucide-react';
 import { UserAvatar, DeviceTypeBadge } from './OnboardingModal';
 
@@ -311,6 +315,12 @@ export default function FileManager({
   const [loading, setLoading] = useState(false);
 
   const [selectedRelPath, setSelectedRelPath] = useState(null);
+  const [selectedPaths, setSelectedPaths] = useState([]);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const selectionAnchorRef = useRef(null);
+  const [uploadProgress, setUploadProgress] = useState(null); // { active, phase, currentName, processedFiles, totalFiles, processedBytes, totalBytes, percent, errorCount }
+  const uploadClearTimerRef = useRef(null);
+  const [deleteSelectedModal, setDeleteSelectedModal] = useState(null); // string[] | null
   const [viewMode, setViewMode] = useState('grid'); // 'grid' | 'list'
   const [sortBy, setSortBy] = useState('name'); // 'name' | 'size' | 'date'
   const [sortDir, setSortDir] = useState('asc'); // 'asc' | 'desc'
@@ -524,7 +534,26 @@ export default function FileManager({
       })
     );
 
+    unsubs.push(
+      api.onEvent('vault:upload-progress', (payload) => {
+        if (!payload) return;
+        if (uploadClearTimerRef.current) {
+          clearTimeout(uploadClearTimerRef.current);
+          uploadClearTimerRef.current = null;
+        }
+        setUploadProgress(payload);
+        if (!payload.active) {
+          uploadClearTimerRef.current = setTimeout(() => {
+            setUploadProgress(null);
+          }, 4000);
+        }
+      })
+    );
+
     return () => {
+      if (uploadClearTimerRef.current) {
+        clearTimeout(uploadClearTimerRef.current);
+      }
       for (const unsub of unsubs) {
         if (typeof unsub === 'function') unsub();
       }
@@ -643,6 +672,43 @@ export default function FileManager({
     return copy;
   }, [searchResults, items, sortBy, sortDir, lang]);
 
+  const activeSelectionPaths = useMemo(() => {
+    if (selectedPaths.length > 0) return selectedPaths;
+    return selectedRelPath ? [selectedRelPath] : [];
+  }, [selectedPaths, selectedRelPath]);
+
+  const setSingleSelection = useCallback((relPath) => {
+    setSelectedRelPath(relPath || null);
+    setSelectedPaths(relPath ? [relPath] : []);
+    selectionAnchorRef.current = relPath || null;
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedRelPath(null);
+    setSelectedPaths([]);
+    setSelectionMode(false);
+    selectionAnchorRef.current = null;
+  }, []);
+
+  const togglePathSelection = useCallback((relPath) => {
+    if (!relPath) return;
+    setSelectedPaths((prev) => {
+      const exists = prev.includes(relPath);
+      const next = exists ? prev.filter((p) => p !== relPath) : [...prev, relPath];
+      setSelectedRelPath(next[next.length - 1] || null);
+      return next;
+    });
+    selectionAnchorRef.current = relPath;
+  }, []);
+
+  // Clear stale selection when directory changes
+  useEffect(() => {
+    setSelectedPaths([]);
+    setSelectionMode(false);
+    setSelectedRelPath(null);
+    selectionAnchorRef.current = null;
+  }, [currentPath]);
+
   const selectedNode = useMemo(
     () => activeItems.find((n) => n.rel_path === selectedRelPath) || null,
     [activeItems, selectedRelPath]
@@ -756,12 +822,34 @@ export default function FileManager({
             setLiveEditBlockedModal({ editors: res.editors || [] });
             return;
           }
+          if (res.code === 'LOCKED' && res.blockingAncestor) {
+            setUnlockModal({
+              blockingPath: res.blockingAncestor.relPath,
+              blockingName: res.blockingAncestor.name,
+              password: '',
+              error: '',
+              pendingAction: null,
+              showRecovery: false,
+              recoveryInfo: null,
+              method: 'security_qa',
+              answerOrKey: '',
+              newPassword: '',
+              recovering: false
+            });
+            return;
+          }
           throw new Error(res.error || t('error'));
         }
         if (selectedRelPath === node.rel_path) {
-          setSelectedRelPath(null);
           setPreviewData(null);
         }
+        setSelectedPaths((prev) => {
+          const next = prev.filter((p) => p !== node.rel_path);
+          if (selectedRelPath === node.rel_path) {
+            setSelectedRelPath(next[next.length - 1] || null);
+          }
+          return next;
+        });
         onToast?.(t('success'), 'success');
         await loadDirectory(currentPath);
       } catch (err) {
@@ -769,6 +857,59 @@ export default function FileManager({
       }
     },
     [currentPath, loadDirectory, onToast, selectedRelPath, t]
+  );
+
+  const handleDeleteMany = useCallback(
+    async (pathsToDelete) => {
+      const list = Array.isArray(pathsToDelete) ? pathsToDelete.filter(Boolean) : [];
+      if (list.length === 0) return;
+      try {
+        const api = getApi();
+        let res;
+        if (typeof api.vaultDeleteManyToTrash === 'function') {
+          res = await api.vaultDeleteManyToTrash(list);
+        } else {
+          for (const rel of list) {
+            const r = await api.vaultDeleteToTrash(rel);
+            if (r && r.ok === false) {
+              res = r;
+              break;
+            }
+          }
+          if (!res) res = { ok: true, deleted: list };
+        }
+        if (res && res.ok === false) {
+          if (res.code === 'FILE_LOCKED_LIVE_EDIT') {
+            setLiveEditBlockedModal({ editors: res.editors || [] });
+            return;
+          }
+          if (res.code === 'LOCKED' && res.blockingAncestor) {
+            setUnlockModal({
+              blockingPath: res.blockingAncestor.relPath,
+              blockingName: res.blockingAncestor.name,
+              password: '',
+              error: '',
+              pendingAction: null,
+              showRecovery: false,
+              recoveryInfo: null,
+              method: 'security_qa',
+              answerOrKey: '',
+              newPassword: '',
+              recovering: false
+            });
+            return;
+          }
+          throw new Error(res.error || t('error'));
+        }
+        clearSelection();
+        setPreviewData(null);
+        onToast?.(t('success'), 'success');
+        await loadDirectory(currentPath);
+      } catch (err) {
+        onToast?.(err?.message || t('error'), 'error');
+      }
+    },
+    [clearSelection, currentPath, loadDirectory, onToast, t]
   );
 
   const handleMoveOrCopy = useCallback(
@@ -823,6 +964,7 @@ export default function FileManager({
         setConflictModal({
           kind: 'upload',
           osPaths: res.osPaths || [],
+          extraDirs: res.extraDirs || [],
           targetParentPath: currentPath,
           conflicts: res.conflicts || []
         });
@@ -831,24 +973,60 @@ export default function FileManager({
       if (res && res.ok === false) {
         throw new Error(res.error || t('error'));
       }
-      onToast?.(t('success'), 'success');
+      if (Array.isArray(res?.failedFiles) && res.failedFiles.length > 0) {
+        onToast?.(t('vaultUploadPartialError', { count: res.failedFiles.length }), 'warning');
+      } else {
+        onToast?.(t('success'), 'success');
+      }
       await loadDirectory(currentPath);
     } catch (err) {
       onToast?.(err?.message || t('error'), 'error');
     }
   };
 
-  const handleUploadOsPaths = async (osPaths, targetFolder, strategy = 'prompt') => {
+  const handleUploadFolderFromDialog = async () => {
+    try {
+      const api = getApi();
+      if (typeof api.vaultUploadFolderFromDialog !== 'function') return;
+      const res = await api.vaultUploadFolderFromDialog(currentPath);
+      if (res?.canceled) return;
+      if (res?.conflict) {
+        setConflictModal({
+          kind: 'upload',
+          osPaths: res.osPaths || [],
+          extraDirs: res.extraDirs || [],
+          targetParentPath: currentPath,
+          conflicts: res.conflicts || []
+        });
+        return;
+      }
+      if (res && res.ok === false) {
+        throw new Error(res.error || t('error'));
+      }
+      if (Array.isArray(res?.failedFiles) && res.failedFiles.length > 0) {
+        onToast?.(t('vaultUploadPartialError', { count: res.failedFiles.length }), 'warning');
+      } else {
+        onToast?.(t('success'), 'success');
+      }
+      await loadDirectory(currentPath);
+    } catch (err) {
+      onToast?.(err?.message || t('error'), 'error');
+    }
+  };
+
+  const handleUploadOsPaths = async (osPaths, targetFolder, strategy = 'prompt', extraDirs = []) => {
     try {
       const res = await getApi().vaultUploadOsPaths(
         osPaths,
         targetFolder,
-        strategy
+        strategy,
+        extraDirs
       );
       if (res?.conflict) {
         setConflictModal({
           kind: 'upload',
           osPaths,
+          extraDirs: res.extraDirs || extraDirs || [],
           targetParentPath: targetFolder,
           conflicts: res.conflicts || []
         });
@@ -858,7 +1036,11 @@ export default function FileManager({
         throw new Error(res.error || t('error'));
       }
       setConflictModal(null);
-      onToast?.(t('success'), 'success');
+      if (Array.isArray(res?.failedFiles) && res.failedFiles.length > 0) {
+        onToast?.(t('vaultUploadPartialError', { count: res.failedFiles.length }), 'warning');
+      } else {
+        onToast?.(t('success'), 'success');
+      }
       await loadDirectory(currentPathRef.current);
     } catch (err) {
       onToast?.(err?.message || t('error'), 'error');
@@ -968,7 +1150,10 @@ export default function FileManager({
         node: res.node || node,
         ownerName: res.ownerName || '',
         effectiveAcl: res.effectiveAcl || node.effectiveAcl,
-        auditLogs: res.auditLogs || []
+        auditLogs: res.auditLogs || [],
+        subtreeSize: res.subtreeSize ?? res.node?.subtreeSize ?? node.subtreeSize ?? 0,
+        fileCount: res.fileCount ?? res.node?.fileCount ?? node.fileCount ?? 0,
+        folderCount: res.folderCount ?? res.node?.folderCount ?? node.folderCount ?? 0
       });
     } catch (err) {
       setPropsModal(null);
@@ -1158,7 +1343,7 @@ export default function FileManager({
     }
   };
 
-  // Keyboard shortcuts (Ctrl+X, Ctrl+C, Ctrl+V, F2, Delete)
+  // Keyboard shortcuts (Ctrl+A, Ctrl+X, Ctrl+C, Ctrl+V, F2, Delete, Escape)
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = String(e.target?.tagName || '').toLowerCase();
@@ -1171,38 +1356,67 @@ export default function FileManager({
         permModal ||
         propsModal ||
         sendChatModal ||
-        conflictModal
+        conflictModal ||
+        deleteSelectedModal
       ) {
         return;
       }
 
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'x' && selectedNode) {
+      if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        setClipboard({ op: 'cut', paths: [selectedNode.rel_path] });
-        onToast?.(`${t('vaultCut')}: ${selectedNode.name}`, 'info');
-      } else if (mod && e.key.toLowerCase() === 'c' && selectedNode) {
+        if (activeItems.length > 0) {
+          setSelectedPaths(activeItems.map((it) => it.rel_path));
+          setSelectionMode(true);
+        }
+      } else if (e.key === 'Escape' && (selectedPaths.length > 0 || selectionMode)) {
         e.preventDefault();
-        setClipboard({ op: 'copy', paths: [selectedNode.rel_path] });
-        onToast?.(`${t('vaultCopy')}: ${selectedNode.name}`, 'info');
+        clearSelection();
+      } else if (mod && e.key.toLowerCase() === 'x' && activeSelectionPaths.length > 0) {
+        e.preventDefault();
+        setClipboard({ op: 'cut', paths: activeSelectionPaths });
+        onToast?.(
+          activeSelectionPaths.length > 1
+            ? `${t('vaultCut')} (${activeSelectionPaths.length})`
+            : `${t('vaultCut')}: ${selectedNode?.name || activeSelectionPaths[0]}`,
+          'info'
+        );
+      } else if (mod && e.key.toLowerCase() === 'c' && activeSelectionPaths.length > 0) {
+        e.preventDefault();
+        setClipboard({ op: 'copy', paths: activeSelectionPaths });
+        onToast?.(
+          activeSelectionPaths.length > 1
+            ? `${t('vaultCopy')} (${activeSelectionPaths.length})`
+            : `${t('vaultCopy')}: ${selectedNode?.name || activeSelectionPaths[0]}`,
+          'info'
+        );
       } else if (mod && e.key.toLowerCase() === 'v' && clipboard?.paths?.length) {
         e.preventDefault();
         handlePaste();
-      } else if (e.key === 'F2' && selectedNode) {
+      } else if (e.key === 'F2' && activeSelectionPaths.length === 1 && selectedNode) {
         e.preventDefault();
         setRenameModal({ node: selectedNode, value: selectedNode.name });
-      } else if (e.key === 'Delete' && selectedNode) {
+      } else if (e.key === 'Delete' && activeSelectionPaths.length > 0) {
         e.preventDefault();
-        handleDeleteNode(selectedNode);
+        if (activeSelectionPaths.length > 1) {
+          setDeleteSelectedModal(activeSelectionPaths);
+        } else if (selectedNode) {
+          handleDeleteNode(selectedNode);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeItems,
+    activeSelectionPaths,
+    selectedPaths,
+    selectionMode,
     selectedNode,
     clipboard,
     handlePaste,
     handleDeleteNode,
+    clearSelection,
     newFolderModal,
     renameModal,
     unlockModal,
@@ -1211,11 +1425,67 @@ export default function FileManager({
     propsModal,
     sendChatModal,
     conflictModal,
+    deleteSelectedModal,
     onToast,
     t
   ]);
 
-  // Explorer Drag & Drop (OS files upload + Vault internal drag-to-folder/breadcrumb)
+  // Explorer Drag & Drop (OS files/folders upload + Vault internal drag-to-folder/breadcrumb)
+  const collectDroppedWebEntries = async (dataTransfer) => {
+    const items = Array.from(dataTransfer?.items || []);
+    const hasEntries = items.some((it) => typeof it.webkitGetAsEntry === 'function');
+    if (!hasEntries) {
+      return { files: Array.from(dataTransfer?.files || []), extraDirs: [] };
+    }
+
+    const files = [];
+    const extraDirs = [];
+
+    const readAllDirectoryEntries = async (dirReader) => {
+      const all = [];
+      // Chrome returns at most 100 entries per readEntries() call
+      while (true) {
+        const batch = await new Promise((resolve, reject) =>
+          dirReader.readEntries(resolve, reject)
+        );
+        if (!batch || batch.length === 0) break;
+        all.push(...batch);
+      }
+      return all;
+    };
+
+    const traverseEntry = async (entry, prefix = '') => {
+      if (!entry) return;
+      if (entry.isFile) {
+        const fileObj = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        if (fileObj) {
+          const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+          files.push({ file: fileObj, relativePath: relPath });
+        }
+      } else if (entry.isDirectory) {
+        const dirRel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        extraDirs.push(dirRel);
+        const childEntries = await readAllDirectoryEntries(entry.createReader());
+        for (const child of childEntries) {
+          await traverseEntry(child, dirRel);
+        }
+      }
+    };
+
+    for (const item of items) {
+      if (item.kind && item.kind !== 'file') continue;
+      const entry = item.webkitGetAsEntry?.();
+      if (entry) {
+        await traverseEntry(entry, '');
+      }
+    }
+
+    if (files.length === 0 && extraDirs.length === 0) {
+      return { files: Array.from(dataTransfer?.files || []), extraDirs: [] };
+    }
+    return { files, extraDirs };
+  };
+
   const handleExplorerDragEnter = (e) => {
     const types = Array.from(e.dataTransfer?.types || []);
     if (types.includes('Files')) {
@@ -1249,14 +1519,17 @@ export default function FileManager({
 
     const droppedFiles = Array.from(e.dataTransfer?.files || []);
     const osPaths = droppedFiles.map((f) => f.path).filter(Boolean);
-    if (osPaths.length > 0) {
+    if (osPaths.length > 0 && !getApi()?.isWebClient) {
       e.preventDefault();
       e.stopPropagation();
       await handleUploadOsPaths(osPaths, currentPath, 'prompt');
-    } else if (getApi()?.isWebClient && droppedFiles.length > 0) {
+    } else if (getApi()?.isWebClient && (droppedFiles.length > 0 || e.dataTransfer?.items?.length > 0)) {
       e.preventDefault();
       e.stopPropagation();
-      await handleUploadOsPaths(droppedFiles, currentPath, 'prompt');
+      const { files, extraDirs } = await collectDroppedWebEntries(e.dataTransfer);
+      if (files.length > 0 || extraDirs.length > 0) {
+        await handleUploadOsPaths(files, currentPath, 'prompt', extraDirs);
+      }
     }
   };
 
@@ -1272,8 +1545,14 @@ export default function FileManager({
     if (vaultRaw) {
       try {
         const dragged = JSON.parse(vaultRaw);
-        if (!dragged?.relPath || dragged.relPath === targetFolderRelPath) return;
-        await handleMoveOrCopy('move', [dragged.relPath], targetFolderRelPath, 'prompt');
+        const relPaths = Array.isArray(dragged?.relPaths) && dragged.relPaths.length > 0
+          ? dragged.relPaths
+          : dragged?.relPath
+          ? [dragged.relPath]
+          : [];
+        const filtered = relPaths.filter((p) => p && p !== targetFolderRelPath);
+        if (filtered.length === 0) return;
+        await handleMoveOrCopy('move', filtered, targetFolderRelPath, 'prompt');
       } catch {
         // ignore invalid drag data
       }
@@ -1282,10 +1561,13 @@ export default function FileManager({
 
     const droppedFiles = Array.from(e.dataTransfer?.files || []);
     const osPaths = droppedFiles.map((f) => f.path).filter(Boolean);
-    if (osPaths.length > 0) {
+    if (osPaths.length > 0 && !getApi()?.isWebClient) {
       await handleUploadOsPaths(osPaths, targetFolderRelPath, 'prompt');
-    } else if (getApi()?.isWebClient && droppedFiles.length > 0) {
-      await handleUploadOsPaths(droppedFiles, targetFolderRelPath, 'prompt');
+    } else if (getApi()?.isWebClient && (droppedFiles.length > 0 || e.dataTransfer?.items?.length > 0)) {
+      const { files, extraDirs } = await collectDroppedWebEntries(e.dataTransfer);
+      if (files.length > 0 || extraDirs.length > 0) {
+        await handleUploadOsPaths(files, targetFolderRelPath, 'prompt', extraDirs);
+      }
     }
   };
 
@@ -1401,15 +1683,46 @@ export default function FileManager({
             <span>{t('vaultUpload')}</span>
           </button>
 
+          <button
+            type="button"
+            onClick={handleUploadFolderFromDialog}
+            className="inline-flex items-center gap-1.5 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition min-h-[40px] md:min-h-0"
+          >
+            <FolderUp className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
+            <span>{t('vaultUploadFolder')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (selectionMode || selectedPaths.length > 0) {
+                clearSelection();
+              } else {
+                setSelectionMode(true);
+              }
+            }}
+            title={t('vaultSelect')}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl text-xs font-semibold transition min-h-[40px] md:min-h-0 ${
+              selectionMode || selectedPaths.length > 1
+                ? 'bg-indigo-100 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 ring-1 ring-indigo-300 dark:ring-indigo-500/40'
+                : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            <CheckSquare className="w-4 h-4 md:w-3.5 md:h-3.5" strokeWidth={1.5} />
+            <span>{t('vaultSelect')}</span>
+          </button>
+
           <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 hidden sm:block" />
 
           <button
             type="button"
-            disabled={!selectedNode}
-            onClick={() =>
-              selectedNode &&
-              setClipboard({ op: 'cut', paths: [selectedNode.rel_path] })
-            }
+            disabled={activeSelectionPaths.length === 0}
+            onClick={() => {
+              if (activeSelectionPaths.length > 0) {
+                setClipboard({ op: 'cut', paths: activeSelectionPaths });
+                onToast?.(`${t('vaultCut')} (${activeSelectionPaths.length})`, 'info');
+              }
+            }}
             title={`${t('vaultCut')} (Ctrl+X)`}
             className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
@@ -1418,11 +1731,13 @@ export default function FileManager({
 
           <button
             type="button"
-            disabled={!selectedNode}
-            onClick={() =>
-              selectedNode &&
-              setClipboard({ op: 'copy', paths: [selectedNode.rel_path] })
-            }
+            disabled={activeSelectionPaths.length === 0}
+            onClick={() => {
+              if (activeSelectionPaths.length > 0) {
+                setClipboard({ op: 'copy', paths: activeSelectionPaths });
+                onToast?.(`${t('vaultCopy')} (${activeSelectionPaths.length})`, 'info');
+              }
+            }}
             title={`${t('vaultCopy')} (Ctrl+C)`}
             className="p-2.5 md:p-1.5 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 transition"
           >
@@ -1441,7 +1756,7 @@ export default function FileManager({
 
           <button
             type="button"
-            disabled={!selectedNode}
+            disabled={activeSelectionPaths.length !== 1 || !selectedNode}
             onClick={() =>
               selectedNode &&
               setRenameModal({ node: selectedNode, value: selectedNode.name })
@@ -1454,8 +1769,14 @@ export default function FileManager({
 
           <button
             type="button"
-            disabled={!selectedNode}
-            onClick={() => selectedNode && handleDeleteNode(selectedNode)}
+            disabled={activeSelectionPaths.length === 0}
+            onClick={() => {
+              if (activeSelectionPaths.length > 1) {
+                setDeleteSelectedModal(activeSelectionPaths);
+              } else if (selectedNode) {
+                handleDeleteNode(selectedNode);
+              }
+            }}
             title={`${t('vaultDelete')} (Del)`}
             className="p-2.5 md:p-1.5 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 disabled:opacity-35 transition"
           >
@@ -1693,6 +2014,98 @@ export default function FileManager({
         </div>
       )}
 
+      {/* UPLOAD PROGRESS BAR */}
+      {uploadProgress && (
+        <div className="px-4 py-2 bg-indigo-50/90 dark:bg-indigo-950/50 border-b border-indigo-200/80 dark:border-indigo-800/60 shrink-0 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-indigo-800 dark:text-indigo-200 truncate">
+              {uploadProgress.phase === 'done'
+                ? t('vaultUploadComplete', {
+                    count: uploadProgress.totalFiles || uploadProgress.completedFiles || 1
+                  })
+                : t('vaultUploadingProgress', {
+                    current: Math.max(1, uploadProgress.completedFiles || 1),
+                    total: Math.max(1, uploadProgress.totalFiles || 1),
+                    name: uploadProgress.currentFile || ''
+                  })}
+            </span>
+            <span className="font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
+              {uploadProgress.percent ?? 0}%
+            </span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-indigo-200/80 dark:bg-indigo-900 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-150 ${
+                uploadProgress.phase === 'done' ? 'bg-emerald-500' : 'bg-indigo-600'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(0, uploadProgress.percent ?? 0))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* MULTI-SELECT BATCH ACTION BAR */}
+      {(selectionMode || selectedPaths.length > 1) && (
+        <div className="px-4 py-2 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span className="text-xs font-bold text-indigo-700 dark:text-indigo-300">
+            {t('vaultSelectedCount', { count: activeSelectionPaths.length })}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedPaths(activeItems.map((it) => it.rel_path))}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition"
+            >
+              {t('vaultSelectAll')}
+            </button>
+            <button
+              type="button"
+              disabled={activeSelectionPaths.length === 0}
+              onClick={() => {
+                setClipboard({ op: 'cut', paths: activeSelectionPaths });
+                onToast?.(`${t('vaultCut')} (${activeSelectionPaths.length})`, 'info');
+              }}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-40 transition"
+            >
+              {t('vaultCut')}
+            </button>
+            <button
+              type="button"
+              disabled={activeSelectionPaths.length === 0}
+              onClick={() => {
+                setClipboard({ op: 'copy', paths: activeSelectionPaths });
+                onToast?.(`${t('vaultCopy')} (${activeSelectionPaths.length})`, 'info');
+              }}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-40 transition"
+            >
+              {t('vaultCopy')}
+            </button>
+            <button
+              type="button"
+              disabled={activeSelectionPaths.length === 0}
+              onClick={() => {
+                if (activeSelectionPaths.length === 1) {
+                  const single = activeItems.find((it) => it.rel_path === activeSelectionPaths[0]);
+                  if (single) handleDeleteNode(single);
+                } else {
+                  setDeleteSelectedModal(activeSelectionPaths);
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-40 transition"
+            >
+              {t('vaultDelete')}
+            </button>
+            <button
+              type="button"
+              onClick={clearSelection}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition"
+            >
+              {t('vaultClearSelection')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* MAIN WORKSPACE: EXPLORER + RIGHT PREVIEW PANE */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Explorer Items Canvas */}
@@ -1700,7 +2113,7 @@ export default function FileManager({
           className="flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden p-3 sm:p-4 relative"
           onClick={() => {
             if (suppressClickUntilRef.current > Date.now()) return;
-            setSelectedRelPath(null);
+            if (!selectionMode) clearSelection();
           }}
           onContextMenu={(e) => openContextMenuAt(e, null)}
           {...makeTouchHandlers(null)}
@@ -1726,9 +2139,9 @@ export default function FileManager({
             </div>
           ) : viewMode === 'grid' ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
-              {activeItems.map((node) => {
+              {activeItems.map((node, itemIdx) => {
                 const { Icon, color, bg } = getFileVisual(node);
-                const isSelected = selectedRelPath === node.rel_path;
+                const isSelected = activeSelectionPaths.includes(node.rel_path);
                 const isProtected = Boolean(
                   node.isProtected ||
                     node.hasPassword ||
@@ -1739,16 +2152,25 @@ export default function FileManager({
                 const presStrip = formatPresenceStrip(presEntries, t);
                 const isFolderDropTarget =
                   node.is_dir && dropTargetPath === node.rel_path;
+                const folderSubtitle = node.is_dir
+                  ? node.subtreeSize > 0
+                    ? `${formatBytes(node.subtreeSize)} • ${(node.fileCount || 0) + (node.folderCount || 0)}`
+                    : t('vaultFolderLabel')
+                  : formatBytes(node.size);
 
                 return (
                   <div
                     key={node.rel_path}
                     draggable
                     onDragStart={(e) => {
+                      const dragPaths = activeSelectionPaths.includes(node.rel_path)
+                        ? activeSelectionPaths
+                        : [node.rel_path];
                       e.dataTransfer.setData(
                         'application/x-twinsync-vault',
                         JSON.stringify({
                           relPath: node.rel_path,
+                          relPaths: dragPaths,
                           name: node.name,
                           isDir: Boolean(node.is_dir)
                         })
@@ -1777,7 +2199,26 @@ export default function FileManager({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (suppressClickUntilRef.current > Date.now()) return;
-                      setSelectedRelPath(node.rel_path);
+                      if (e.shiftKey && selectionAnchorRef.current) {
+                        const anchorIdx = activeItems.findIndex(
+                          (it) => it.rel_path === selectionAnchorRef.current
+                        );
+                        if (anchorIdx >= 0) {
+                          const start = Math.min(anchorIdx, itemIdx);
+                          const end = Math.max(anchorIdx, itemIdx);
+                          const rangePaths = activeItems
+                            .slice(start, end + 1)
+                            .map((it) => it.rel_path);
+                          setSelectedPaths(rangePaths);
+                          setSelectedRelPath(node.rel_path);
+                          return;
+                        }
+                      }
+                      if (e.ctrlKey || e.metaKey || selectionMode) {
+                        togglePathSelection(node.rel_path);
+                        return;
+                      }
+                      setSingleSelection(node.rel_path);
                       if (isMobileViewport && node.is_dir) {
                         handleOpenItem(node);
                       }
@@ -1796,6 +2237,26 @@ export default function FileManager({
                         : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-sm'
                     }`}
                   >
+                    {/* Selection Checkbox */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePathSelection(node.rel_path);
+                      }}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      aria-label={t('vaultSelect')}
+                      className={`absolute top-2 start-2 z-10 w-6 h-6 rounded-lg border flex items-center justify-center transition ${
+                        isSelected
+                          ? 'bg-indigo-600 border-indigo-600 text-white opacity-100'
+                          : selectionMode || selectedPaths.length > 0
+                          ? 'bg-white/90 dark:bg-slate-800/90 border-slate-300 dark:border-slate-600 text-transparent opacity-100'
+                          : 'bg-white/90 dark:bg-slate-800/90 border-slate-300 dark:border-slate-600 text-transparent opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
+                    </button>
+
                     {/* Mobile Quick Menu Trigger */}
                     <button
                       type="button"
@@ -1816,7 +2277,7 @@ export default function FileManager({
                     </button>
                     {/* Live Presence Badge (Top-Start) */}
                     {presEntries.length > 0 && (
-                      <div className="absolute top-2.5 start-2.5">
+                      <div className="absolute top-2.5 start-9">
                         <PresenceBadge entries={presEntries} t={t} />
                       </div>
                     )}
@@ -1842,7 +2303,7 @@ export default function FileManager({
                         {node.name}
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5 truncate">
-                        {node.is_dir ? t('vaultFolderLabel') : formatBytes(node.size)}
+                        {folderSubtitle}
                       </div>
                       {presStrip && (
                         <div
@@ -1887,9 +2348,9 @@ export default function FileManager({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {activeItems.map((node) => {
+                  {activeItems.map((node, itemIdx) => {
                     const { Icon, color, bg } = getFileVisual(node);
-                    const isSelected = selectedRelPath === node.rel_path;
+                    const isSelected = activeSelectionPaths.includes(node.rel_path);
                     const isProtected = Boolean(
                       node.isProtected ||
                         node.hasPassword ||
@@ -1906,10 +2367,14 @@ export default function FileManager({
                         key={node.rel_path}
                         draggable
                         onDragStart={(e) => {
+                          const dragPaths = activeSelectionPaths.includes(node.rel_path)
+                            ? activeSelectionPaths
+                            : [node.rel_path];
                           e.dataTransfer.setData(
                             'application/x-twinsync-vault',
                             JSON.stringify({
                               relPath: node.rel_path,
+                              relPaths: dragPaths,
                               name: node.name,
                               isDir: Boolean(node.is_dir)
                             })
@@ -1940,7 +2405,26 @@ export default function FileManager({
                         onClick={(e) => {
                           e.stopPropagation();
                           if (suppressClickUntilRef.current > Date.now()) return;
-                          setSelectedRelPath(node.rel_path);
+                          if (e.shiftKey && selectionAnchorRef.current) {
+                            const anchorIdx = activeItems.findIndex(
+                              (it) => it.rel_path === selectionAnchorRef.current
+                            );
+                            if (anchorIdx >= 0) {
+                              const start = Math.min(anchorIdx, itemIdx);
+                              const end = Math.max(anchorIdx, itemIdx);
+                              const rangePaths = activeItems
+                                .slice(start, end + 1)
+                                .map((it) => it.rel_path);
+                              setSelectedPaths(rangePaths);
+                              setSelectedRelPath(node.rel_path);
+                              return;
+                            }
+                          }
+                          if (e.ctrlKey || e.metaKey || selectionMode) {
+                            togglePathSelection(node.rel_path);
+                            return;
+                          }
+                          setSingleSelection(node.rel_path);
                           if (isMobileViewport && node.is_dir) {
                             handleOpenItem(node);
                           }
@@ -1961,6 +2445,22 @@ export default function FileManager({
                       >
                         <td className="py-2.5 px-3">
                           <div className="flex items-center gap-2.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                togglePathSelection(node.rel_path);
+                              }}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              aria-label={t('vaultSelect')}
+                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                                isSelected
+                                  ? 'bg-indigo-600 border-indigo-600 text-white'
+                                  : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-transparent hover:border-indigo-400'
+                              }`}
+                            >
+                              <Check className="w-3 h-3" strokeWidth={2.5} />
+                            </button>
                             <div
                               className={`w-8 h-8 rounded-lg ${bg} ${color} flex items-center justify-center shrink-0`}
                             >
@@ -2000,7 +2500,11 @@ export default function FileManager({
                           </div>
                         </td>
                         <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                          {node.is_dir ? '—' : formatBytes(node.size)}
+                          {node.is_dir
+                            ? node.subtreeSize > 0
+                              ? formatBytes(node.subtreeSize)
+                              : '—'
+                            : formatBytes(node.size)}
                         </td>
                         <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap hidden sm:table-cell">
                           {formatDate(node.updated_at, lang)}
@@ -2184,15 +2688,37 @@ export default function FileManager({
                         {selectedNode.is_dir ? t('propsFolder') : t('propsFile')}
                       </span>
                     </div>
-                    {!selectedNode.is_dir && (
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-500 dark:text-slate-400">
-                          {t('propsSize')}
-                        </span>
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">
-                          {formatBytes(selectedNode.size)}
-                        </span>
-                      </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {selectedNode.is_dir ? t('vaultTotalSize') : t('propsSize')}
+                      </span>
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        {selectedNode.is_dir
+                          ? formatBytes(
+                              previewData?.totalSize ?? selectedNode.subtreeSize ?? 0
+                            )
+                          : formatBytes(selectedNode.size)}
+                      </span>
+                    </div>
+                    {selectedNode.is_dir && (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {t('vaultFilesCount')}
+                          </span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {previewData?.fileCount ?? selectedNode.fileCount ?? 0}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {t('vaultSubfoldersCount')}
+                          </span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {previewData?.folderCount ?? selectedNode.folderCount ?? 0}
+                          </span>
+                        </div>
+                      </>
                     )}
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-slate-500 dark:text-slate-400">
@@ -2266,6 +2792,73 @@ export default function FileManager({
               <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2" />
             )}
           {contextMenu.node ? (
+            selectedPaths.length > 1 &&
+            selectedPaths.includes(contextMenu.node.rel_path) ? (
+              <>
+                <div className="px-3.5 py-1.5 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 border-b border-slate-100 dark:border-slate-800">
+                  {t('vaultSelectedCount', { count: selectedPaths.length })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const paths = [...selectedPaths];
+                    setContextMenu(null);
+                    setClipboard({ op: 'cut', paths });
+                    onToast?.(`${t('vaultCut')} (${paths.length})`, 'info');
+                  }}
+                  className="w-full px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-start"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Scissors className="w-4 h-4 text-slate-500" strokeWidth={1.5} />
+                    <span>{t('ctxCut')}</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">Ctrl+X</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const paths = [...selectedPaths];
+                    setContextMenu(null);
+                    setClipboard({ op: 'copy', paths });
+                    onToast?.(`${t('vaultCopy')} (${paths.length})`, 'info');
+                  }}
+                  className="w-full px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-start"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Copy className="w-4 h-4 text-slate-500" strokeWidth={1.5} />
+                    <span>{t('ctxCopy')}</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">Ctrl+C</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const paths = [...selectedPaths];
+                    setContextMenu(null);
+                    setDeleteSelectedModal(paths);
+                  }}
+                  className="w-full px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-rose-50 dark:hover:bg-rose-500/15 text-rose-600 dark:text-rose-400 text-start"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Trash2 className="w-4 h-4" strokeWidth={1.5} />
+                    <span>{t('ctxDelete')} ({selectedPaths.length})</span>
+                  </span>
+                  <span className="text-[10px] opacity-75">Del</span>
+                </button>
+                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    clearSelection();
+                  }}
+                  className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 text-start"
+                >
+                  <X className="w-4 h-4" strokeWidth={1.5} />
+                  <span>{t('vaultClearSelection')}</span>
+                </button>
+              </>
+            ) : (
             <>
               {/* 1. Open */}
               <button
@@ -2279,6 +2872,24 @@ export default function FileManager({
               >
                 <ExternalLink className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
                 <span>{t('ctxOpen')}</span>
+              </button>
+
+              {/* Select Multiple */}
+              <button
+                type="button"
+                onClick={() => {
+                  const n = contextMenu.node;
+                  setContextMenu(null);
+                  setSelectionMode(true);
+                  setSelectedPaths((prev) =>
+                    prev.includes(n.rel_path) ? prev : [...prev, n.rel_path]
+                  );
+                  setSelectedRelPath(n.rel_path);
+                }}
+                className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-start"
+              >
+                <CheckSquare className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
+                <span>{t('vaultSelect')}</span>
               </button>
 
               {/* 2. Quick Preview */}
@@ -2445,6 +3056,7 @@ export default function FileManager({
                 <span>{t('ctxProperties')}</span>
               </button>
             </>
+            )
           ) : (
             <>
               <button
@@ -2469,6 +3081,28 @@ export default function FileManager({
               >
                 <Upload className="w-4 h-4 text-slate-500" strokeWidth={1.5} />
                 <span>{t('vaultUpload')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  handleUploadFolderFromDialog();
+                }}
+                className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-start"
+              >
+                <FolderUp className="w-4 h-4 text-slate-500" strokeWidth={1.5} />
+                <span>{t('vaultUploadFolder')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  setSelectionMode(true);
+                }}
+                className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-start"
+              >
+                <CheckSquare className="w-4 h-4 text-indigo-500" strokeWidth={1.5} />
+                <span>{t('vaultSelect')}</span>
               </button>
               {clipboard?.paths?.length > 0 && (
                 <button
@@ -2975,7 +3609,8 @@ export default function FileManager({
                     handleUploadOsPaths(
                       conflictModal.osPaths,
                       conflictModal.targetParentPath,
-                      'keep_both'
+                      'keep_both',
+                      conflictModal.extraDirs || []
                     );
                   } else {
                     handleMoveOrCopy(
@@ -2997,7 +3632,8 @@ export default function FileManager({
                     handleUploadOsPaths(
                       conflictModal.osPaths,
                       conflictModal.targetParentPath,
-                      'overwrite'
+                      'overwrite',
+                      conflictModal.extraDirs || []
                     );
                   } else {
                     handleMoveOrCopy(
@@ -3011,6 +3647,47 @@ export default function FileManager({
                 className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white"
               >
                 {t('conflictOverwrite')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Batch Delete Confirmation */}
+      {deleteSelectedModal && deleteSelectedModal.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 wm-glass p-4">
+          <div className="wm-animate-in w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" strokeWidth={1.5} />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  {t('vaultDelete')}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  {t('vaultDeleteSelectedConfirm', { count: deleteSelectedModal.length })}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteSelectedModal(null)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targets = [...deleteSelectedModal];
+                  setDeleteSelectedModal(null);
+                  handleDeleteMany(targets);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white"
+              >
+                {t('vaultDelete')}
               </button>
             </div>
           </div>
@@ -3260,13 +3937,27 @@ export default function FileManager({
                       {propsModal.node?.is_dir ? t('propsFolder') : t('propsFile')}
                     </span>
                   </div>
-                  {!propsModal.node?.is_dir && (
-                    <div className="flex justify-between gap-3">
-                      <span className="text-slate-500">{t('propsSize')}</span>
-                      <span className="font-semibold">
-                        {formatBytes(propsModal.node?.size)}
-                      </span>
-                    </div>
+                  <div className="flex justify-between gap-3">
+                    <span className="text-slate-500">
+                      {propsModal.node?.is_dir ? t('vaultTotalSize') : t('propsSize')}
+                    </span>
+                    <span className="font-semibold">
+                      {propsModal.node?.is_dir
+                        ? formatBytes(propsModal.subtreeSize ?? 0)
+                        : formatBytes(propsModal.node?.size)}
+                    </span>
+                  </div>
+                  {propsModal.node?.is_dir && (
+                    <>
+                      <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">{t('vaultFilesCount')}</span>
+                        <span className="font-semibold">{propsModal.fileCount ?? 0}</span>
+                      </div>
+                      <div className="flex justify-between gap-3">
+                        <span className="text-slate-500">{t('vaultSubfoldersCount')}</span>
+                        <span className="font-semibold">{propsModal.folderCount ?? 0}</span>
+                      </div>
+                    </>
                   )}
                   <div className="flex justify-between gap-3">
                     <span className="text-slate-500">{t('propsOwner')}</span>

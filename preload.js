@@ -16,6 +16,7 @@ const ALLOWED_EVENTS = new Set([
   'presence:changed',
   'trash:changed',
   'transfer:progress',
+  'vault:upload-progress',
   'sandbox:conflict-saved',
   'sandbox:saved',
   'sandbox:remote-updated',
@@ -91,10 +92,12 @@ const api = {
   vaultMoveOrCopy: (op, sourcePaths, targetParentPath, conflictStrategy) =>
     ipcRenderer.invoke('vault:moveOrCopy', op, sourcePaths, targetParentPath, conflictStrategy),
   vaultDeleteToTrash: (relPath) => ipcRenderer.invoke('vault:deleteToTrash', relPath),
+  vaultDeleteManyToTrash: (relPaths) => ipcRenderer.invoke('vault:deleteManyToTrash', relPaths),
   vaultOpenFile: (relPath, opts) => ipcRenderer.invoke('vault:openFile', relPath, opts),
   vaultCloseSandboxSession: (sessionId) => ipcRenderer.invoke('vault:closeSandboxSession', sessionId),
   vaultGetPreview: (relPath) => ipcRenderer.invoke('vault:getPreview', relPath),
   vaultUploadFromDialog: (targetParentPath) => ipcRenderer.invoke('vault:uploadFromDialog', targetParentPath),
+  vaultUploadFolderFromDialog: (targetParentPath) => ipcRenderer.invoke('vault:uploadFolderFromDialog', targetParentPath),
   vaultUploadOsPaths: (osPaths, targetParentPath, conflictStrategy) =>
     ipcRenderer.invoke('vault:uploadOsPaths', osPaths, targetParentPath, conflictStrategy),
   vaultSaveCopyAs: (relPath) => ipcRenderer.invoke('vault:saveCopyAs', relPath),

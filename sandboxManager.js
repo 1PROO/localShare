@@ -63,6 +63,14 @@ const TEXT_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.log', '.ini', '.yml', '.yaml', '.sql', '.conf', '.env'
 ]);
 
+function toWinLongPath(p) {
+  if (process.platform !== 'win32' || !p) return p;
+  const resolved = path.resolve(p);
+  if (resolved.length < 240 || resolved.startsWith('\\\\?\\')) return resolved;
+  if (resolved.startsWith('\\\\')) return `\\\\?\\UNC\\${resolved.slice(2)}`;
+  return `\\\\?\\${resolved}`;
+}
+
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico']);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.webm', '.m4a', '.aac']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.avi', '.mkv']);
@@ -256,6 +264,9 @@ function sanitizeNodeForPublic(node) {
     name: node.name,
     is_dir: Boolean(node.is_dir),
     size: node.size || 0,
+    subtreeSize: node.subtreeSize !== undefined ? Number(node.subtreeSize) : (node.size || 0),
+    fileCount: node.fileCount !== undefined ? Number(node.fileCount) : (node.is_dir ? 0 : 1),
+    folderCount: node.folderCount !== undefined ? Number(node.folderCount) : 0,
     mime: node.mime || '',
     sha256: node.sha256 || '',
     owner_uuid: node.owner_uuid,
@@ -377,14 +388,17 @@ class SandboxManager extends EventEmitter {
     this._ensureVaultDirs();
     const normRel = normalizeRelPath(destRelPath);
     const vaultTarget = safeJoin(this.vaultPaths.filesDir, normRel);
-    fs.mkdirSync(path.dirname(vaultTarget), { recursive: true });
+    const vaultTargetLp = toWinLongPath(vaultTarget);
+    const srcLp = toWinLongPath(srcFilePath);
+    fs.mkdirSync(toWinLongPath(path.dirname(vaultTarget)), { recursive: true });
 
-    const { sha256: srcSha, size: srcSize } = await computeFileDigest(srcFilePath);
+    const { sha256: srcSha, size: srcSize } = await computeFileDigest(srcLp);
     const stagingFile = path.join(this.vaultPaths.stagingDir, `${crypto.randomUUID()}.tmp`);
+    const stagingLp = toWinLongPath(stagingFile);
 
     try {
-      fs.copyFileSync(srcFilePath, stagingFile);
-      const { sha256: stageSha, size: stageSize } = await computeFileDigest(stagingFile);
+      fs.copyFileSync(srcLp, stagingLp);
+      const { sha256: stageSha, size: stageSize } = await computeFileDigest(stagingLp);
       if (stageSha !== srcSha || stageSize !== srcSize) {
         throw new Error('Staging verification mismatch: SHA-256 or byte length differed');
       }
@@ -393,12 +407,12 @@ class SandboxManager extends EventEmitter {
         this.meshNetwork.suppressWatch(normRel, 3500);
       }
       // Atomic safe replace without deleting original beforehand
-      fs.renameSync(stagingFile, vaultTarget);
+      fs.renameSync(stagingLp, vaultTargetLp);
 
       return { sha256: stageSha, size: stageSize, vaultTarget };
     } catch (err) {
-      if (fs.existsSync(stagingFile)) {
-        try { fs.unlinkSync(stagingFile); } catch (_) {}
+      if (fs.existsSync(stagingLp)) {
+        try { fs.unlinkSync(stagingLp); } catch (_) {}
       }
       throw err;
     }
@@ -492,7 +506,7 @@ class SandboxManager extends EventEmitter {
     if (typeof this.meshNetwork?.suppressWatch === 'function') {
       this.meshNetwork.suppressWatch(normRel, 3500);
     }
-    fs.mkdirSync(dirTarget, { recursive: true });
+    fs.mkdirSync(toWinLongPath(dirTarget), { recursive: true });
 
     const ownerName = existing
       ? existing.owner_name
@@ -904,40 +918,128 @@ class SandboxManager extends EventEmitter {
     return set;
   }
 
-  async _importSingleOsPathRecursive(osPath, parentRel, targetName, conflictStrategy, actorUuid, importedList) {
-    const stat = fs.statSync(osPath);
+  _collectOsTreeStats(osPath, acc = { files: 0, folders: 0, bytes: 0 }) {
+    try {
+      const lp = toWinLongPath(osPath);
+      const lstat = fs.lstatSync(lp);
+      if (lstat.isSymbolicLink()) return acc;
+      if (lstat.isDirectory()) {
+        acc.folders += 1;
+        const children = fs.readdirSync(lp, { withFileTypes: true });
+        for (const ent of children) {
+          if (ent.isSymbolicLink()) continue;
+          this._collectOsTreeStats(path.join(osPath, ent.name), acc);
+        }
+      } else if (lstat.isFile()) {
+        acc.files += 1;
+        acc.bytes += Number(lstat.size || 0);
+      }
+    } catch (_) {
+      // Ignore unreadable entries during pre-scan
+    }
+    return acc;
+  }
+
+  async _importSingleOsPathRecursive(
+    osPath,
+    parentRel,
+    targetName,
+    conflictStrategy,
+    actorUuid,
+    importedList,
+    tracker = null
+  ) {
+    const lp = toWinLongPath(osPath);
+    let stat;
+    try {
+      stat = fs.lstatSync(lp);
+    } catch (err) {
+      if (tracker) tracker.failedFiles.push({ path: osPath, error: err.message });
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      return;
+    }
+
     const targetRel = parentRel ? `${parentRel}/${targetName}` : targetName;
 
     if (stat.isDirectory()) {
       await this._upsertAndBroadcastFolder(targetRel, actorUuid);
       importedList.push(targetRel);
 
-      const children = fs.readdirSync(osPath, { withFileTypes: true });
+      let children = [];
+      try {
+        children = fs.readdirSync(lp, { withFileTypes: true });
+      } catch (err) {
+        if (tracker) tracker.failedFiles.push({ path: osPath, error: err.message });
+        return;
+      }
+
+      const usedLower = new Set();
       for (const ent of children) {
+        if (ent.isSymbolicLink()) continue;
         const childOsPath = path.join(osPath, ent.name);
-        const safeChildName = sanitizeFileName(ent.name);
+        let safeChildName = sanitizeFileName(ent.name);
+        if (usedLower.has(safeChildName.toLowerCase())) {
+          safeChildName = makeUniqueName(usedLower, safeChildName, ent.isDirectory());
+        }
+        usedLower.add(safeChildName.toLowerCase());
         await this._importSingleOsPathRecursive(
           childOsPath,
           targetRel,
           safeChildName,
           conflictStrategy,
           actorUuid,
-          importedList
+          importedList,
+          tracker
         );
       }
     } else if (stat.isFile()) {
-      if (conflictStrategy === 'overwrite' && typeof this.meshNetwork?.assertNotUnderLiveEdit === 'function') {
-        if (fs.existsSync(safeJoin(this.vaultPaths.filesDir, targetRel))) {
-          this.meshNetwork.assertNotUnderLiveEdit(targetRel, actorUuid);
+      try {
+        if (conflictStrategy === 'overwrite' && typeof this.meshNetwork?.assertNotUnderLiveEdit === 'function') {
+          if (fs.existsSync(toWinLongPath(safeJoin(this.vaultPaths.filesDir, targetRel)))) {
+            this.meshNetwork.assertNotUnderLiveEdit(targetRel, actorUuid);
+          }
+        }
+        const writeRes = await this._atomicWriteFileToVault(osPath, targetRel);
+        await this._upsertAndBroadcastFile(targetRel, {
+          sha256: writeRes.sha256,
+          size: writeRes.size,
+          actorUuid
+        });
+        importedList.push(targetRel);
+        if (tracker) {
+          tracker.processedFiles += 1;
+          tracker.processedBytes += Number(writeRes.size || stat.size || 0);
+          const now = Date.now();
+          if (now - tracker.lastEmitAt > 120 || tracker.processedFiles === tracker.totalFiles) {
+            tracker.lastEmitAt = now;
+            const percent = tracker.totalBytes > 0
+              ? Math.min(100, Math.round((tracker.processedBytes / tracker.totalBytes) * 100))
+              : (tracker.totalFiles > 0 ? Math.min(100, Math.round((tracker.processedFiles / tracker.totalFiles) * 100)) : 100);
+            this.emit('vault:upload-progress', {
+              active: true,
+              phase: 'importing',
+              currentName: targetName,
+              processedFiles: tracker.processedFiles,
+              totalFiles: tracker.totalFiles,
+              processedBytes: tracker.processedBytes,
+              totalBytes: tracker.totalBytes,
+              percent,
+              errorCount: tracker.failedFiles.length
+            });
+          }
+        }
+      } catch (err) {
+        if (err && (err.code === 'FILE_LOCKED_LIVE_EDIT' || err.code === 'FORBIDDEN' || err.code === 'LOCKED')) {
+          throw err;
+        }
+        if (tracker) {
+          tracker.failedFiles.push({ path: osPath, error: err?.message || 'Copy failed' });
+        } else {
+          throw err;
         }
       }
-      const writeRes = await this._atomicWriteFileToVault(osPath, targetRel);
-      await this._upsertAndBroadcastFile(targetRel, {
-        sha256: writeRes.sha256,
-        size: writeRes.size,
-        actorUuid
-      });
-      importedList.push(targetRel);
     }
   }
 
@@ -960,9 +1062,12 @@ class SandboxManager extends EventEmitter {
 
     const validItems = [];
     for (const p of pathsList) {
-      if (fs.existsSync(p)) {
-        const st = fs.statSync(p);
-        validItems.push({ osPath: p, name: sanitizeFileName(path.basename(p)), isDir: st.isDirectory() });
+      const lp = toWinLongPath(p);
+      if (fs.existsSync(lp)) {
+        const st = fs.lstatSync(lp);
+        if (!st.isSymbolicLink()) {
+          validItems.push({ osPath: p, name: sanitizeFileName(path.basename(p)), isDir: st.isDirectory() });
+        }
       }
     }
 
@@ -987,6 +1092,34 @@ class SandboxManager extends EventEmitter {
       return { ok: false, conflict: true, conflicts };
     }
 
+    const treeStats = { files: 0, folders: 0, bytes: 0 };
+    for (const item of validItems) {
+      this._collectOsTreeStats(item.osPath, treeStats);
+    }
+
+    const tracker = {
+      processedFiles: 0,
+      totalFiles: treeStats.files,
+      processedBytes: 0,
+      totalBytes: treeStats.bytes,
+      failedFiles: [],
+      lastEmitAt: 0
+    };
+
+    if (treeStats.files > 1 || treeStats.folders > 0 || treeStats.bytes > 1024 * 1024) {
+      this.emit('vault:upload-progress', {
+        active: true,
+        phase: 'importing',
+        currentName: validItems[0].name,
+        processedFiles: 0,
+        totalFiles: tracker.totalFiles,
+        processedBytes: 0,
+        totalBytes: tracker.totalBytes,
+        percent: 0,
+        errorCount: 0
+      });
+    }
+
     const imported = [];
     for (const item of validItems) {
       let targetName = item.name;
@@ -996,14 +1129,73 @@ class SandboxManager extends EventEmitter {
         }
       }
       existingLower.add(targetName.toLowerCase());
-      await this._importSingleOsPathRecursive(item.osPath, parentRel, targetName, conflictStrategy, actor, imported);
+      await this._importSingleOsPathRecursive(
+        item.osPath,
+        parentRel,
+        targetName,
+        conflictStrategy,
+        actor,
+        imported,
+        tracker
+      );
+    }
+
+    if (treeStats.files > 1 || treeStats.folders > 0 || treeStats.bytes > 1024 * 1024) {
+      this.emit('vault:upload-progress', {
+        active: false,
+        phase: tracker.failedFiles.length > 0 && imported.length === 0 ? 'error' : 'done',
+        currentName: validItems[validItems.length - 1]?.name || '',
+        processedFiles: tracker.processedFiles,
+        totalFiles: tracker.totalFiles,
+        processedBytes: tracker.processedBytes,
+        totalBytes: tracker.totalBytes,
+        percent: 100,
+        errorCount: tracker.failedFiles.length
+      });
     }
 
     if (typeof this.meshNetwork?.emit === 'function') {
       this.meshNetwork.emit('vault:changed', { parentPath: parentRel, paths: imported });
     }
 
-    return { ok: true, imported };
+    if (imported.length === 0 && tracker.failedFiles.length > 0) {
+      return {
+        ok: false,
+        error: tracker.failedFiles[0].error || 'Import failed',
+        failedFiles: tracker.failedFiles
+      };
+    }
+
+    return {
+      ok: true,
+      imported,
+      failedFiles: tracker.failedFiles,
+      totalFiles: tracker.totalFiles,
+      totalBytes: tracker.totalBytes
+    };
+  }
+
+  async saveStreamedFileAsChatBlob({ filePath, fileName, mime }) {
+    this._ensureVaultDirs();
+    const blobId = crypto.randomUUID();
+    const originalName = String(fileName || 'file');
+    const safeName = sanitizeFileName(originalName);
+    const blobDir = path.join(this.vaultPaths.chatBlobsDir, blobId);
+    fs.mkdirSync(blobDir, { recursive: true });
+    const destFile = path.join(blobDir, safeName);
+    fs.copyFileSync(filePath, destFile);
+    const { sha256, size } = await computeFileDigest(destFile);
+    return {
+      blobId,
+      fileName: safeName,
+      originalName,
+      size,
+      mime: mime || guessMime(safeName),
+      sha256,
+      isFolder: false,
+      entryCount: 1,
+      totalSize: size
+    };
   }
 
   async saveBufferAsChatBlob({ buffer, fileName, mime }) {
@@ -1304,12 +1496,23 @@ class SandboxManager extends EventEmitter {
 
     const sanitizedNode = sanitizeNodeForPublic(node);
     if (node.is_dir) {
+      const stats = typeof this.db.getVaultSubtreeStats === 'function'
+        ? this.db.getVaultSubtreeStats(rel)
+        : { totalSize: 0, fileCount: 0, folderCount: 0 };
       return {
         ok: true,
         kind: 'folder',
         mime: 'inode/directory',
-        size: node.size || 0,
-        node: sanitizedNode,
+        size: stats.totalSize,
+        totalSize: stats.totalSize,
+        fileCount: stats.fileCount,
+        folderCount: stats.folderCount,
+        node: {
+          ...sanitizedNode,
+          subtreeSize: stats.totalSize,
+          fileCount: stats.fileCount,
+          folderCount: stats.folderCount
+        },
         effectiveAcl: acl
       };
     }

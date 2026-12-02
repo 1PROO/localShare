@@ -176,7 +176,17 @@
       permPrivate: 'خاص (لي فقط)',
       folderPasswordLabel: 'كلمة مرور اختيارية (اتركها فارغة بدون كلمة مرور)',
       save: 'حفظ',
-      permissionsUpdated: 'تم تحديث الصلاحيات بنجاح'
+      permissionsUpdated: 'تم تحديث الصلاحيات بنجاح',
+      selectMode: 'تحديد متعدد',
+      selectAll: 'تحديد الكل',
+      clearSelection: 'إلغاء التحديد',
+      selectedCount: 'محدد: {n}',
+      uploadProgressFmt: 'جاري الرفع ({cur}/{tot}): {name} ({pct}%)',
+      confirmDeleteMany: 'هل تريد حذف {n} عنصر إلى سلة المحذوفات؟',
+      deletedCount: 'تم نقل {n} عنصر إلى السلة',
+      folderSizeLabel: 'إجمالي الحجم',
+      filesCountLabel: 'عدد الملفات',
+      subfoldersCountLabel: 'المجلدات الفرعية'
     },
     en: {
       appName: 'TwinSync Pro',
@@ -352,7 +362,17 @@
       permPrivate: 'Private (Only Me)',
       folderPasswordLabel: 'Optional password (leave blank for none)',
       save: 'Save',
-      permissionsUpdated: 'Permissions updated'
+      permissionsUpdated: 'Permissions updated',
+      selectMode: 'Select Multiple',
+      selectAll: 'Select All',
+      clearSelection: 'Cancel',
+      selectedCount: 'Selected: {n}',
+      uploadProgressFmt: 'Uploading ({cur}/{tot}): {name} ({pct}%)',
+      confirmDeleteMany: 'Move {n} selected items to Trash?',
+      deletedCount: 'Moved {n} items to Trash',
+      folderSizeLabel: 'Total Size',
+      filesCountLabel: 'Files',
+      subfoldersCountLabel: 'Subfolders'
     }
   };
 
@@ -393,6 +413,8 @@
     vaultItems: [],
     vaultSearchQuery: '',
     vaultClipboard: null,
+    vaultSelectionMode: false,
+    vaultSelectedPaths: [],
     ws: null,
     wsReconnectTimer: null,
     mediaRecorder: null,
@@ -672,6 +694,82 @@
     document.getElementById('btn-vault-new-folder').title = t('newFolder');
     const pasteBtn = document.getElementById('btn-vault-paste');
     if (pasteBtn) pasteBtn.title = t('paste');
+    const selectBtn = document.getElementById('btn-vault-select');
+    if (selectBtn) selectBtn.title = t('selectMode');
+    const batchAllBtn = document.getElementById('btn-batch-all');
+    if (batchAllBtn) batchAllBtn.textContent = t('selectAll');
+    const batchCancelBtn = document.getElementById('btn-batch-cancel');
+    if (batchCancelBtn) batchCancelBtn.textContent = t('clearSelection');
+    const batchCutBtn = document.getElementById('btn-batch-cut');
+    if (batchCutBtn) batchCutBtn.title = t('cut');
+    const batchCopyBtn = document.getElementById('btn-batch-copy');
+    if (batchCopyBtn) batchCopyBtn.title = t('copy');
+    const batchDeleteBtn = document.getElementById('btn-batch-delete');
+    if (batchDeleteBtn) batchDeleteBtn.title = t('deleteItem');
+  }
+
+  function xhrStreamUpload(url, headers, file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      if (state.token) {
+        xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
+      }
+      if (headers && typeof headers === 'object') {
+        Object.keys(headers).forEach((k) => {
+          if (headers[k] !== undefined && headers[k] !== null && headers[k] !== '') {
+            xhr.setRequestHeader(k, String(headers[k]));
+          }
+        });
+      }
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (xhr.upload && typeof onProgress === 'function') {
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress(ev.loaded, ev.total);
+          }
+        };
+      }
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          handleSessionInvalid(t('sessionExpiredBanner'));
+          reject(new Error('Unauthorized'));
+          return;
+        }
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          const err = new Error((data && data.error) || ('HTTP ' + xhr.status));
+          err.status = xhr.status;
+          err.data = data;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error'));
+      xhr.onabort = () => reject(new Error('Upload aborted'));
+      xhr.send(file);
+    });
+  }
+
+  function updateUploadProgressUI(kind, show, label, pct) {
+    const bar = document.getElementById(kind + '-upload-progress');
+    const lbl = document.getElementById(kind + '-upload-label');
+    const pctEl = document.getElementById(kind + '-upload-pct');
+    const fill = document.getElementById(kind + '-upload-fill');
+    if (!bar) return;
+    if (!show) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    if (lbl) lbl.textContent = label || '';
+    const clamped = Math.min(100, Math.max(0, Math.round(pct || 0)));
+    if (pctEl) pctEl.textContent = clamped + '%';
+    if (fill) fill.style.width = clamped + '%';
   }
 
   function readInitialParams() {
@@ -2742,20 +2840,43 @@
       const replyToId = state.replyTo ? state.replyTo.id : '';
       setReplyTo(null);
       closeModal();
-      showToast(t('uploading'));
+      const totalFiles = files.length;
+      const totalBytesAll = files.reduce((s, f) => s + (f.size || 0), 0);
+      let completedBytes = 0;
       try {
-        for (let i = 0; i < files.length; i++) {
+        for (let i = 0; i < totalFiles; i++) {
           const f = files[i];
-          const form = new FormData();
-          form.append('conversationId', convId);
-          if (i === 0 && caption) form.append('caption', caption);
-          if (i === 0 && replyToId) form.append('replyToId', replyToId);
-          form.append('file', f, f.name || ('upload_' + Date.now()));
-          await apiFetch('/api/chat/upload', { method: 'POST', body: form });
+          const fName = f.name || ('upload_' + Date.now());
+          await xhrStreamUpload(
+            '/api/chat/upload-stream',
+            {
+              'X-Conversation-Id': convId,
+              'X-Caption': i === 0 && caption ? encodeURIComponent(caption) : '',
+              'X-Reply-To-Id': i === 0 && replyToId ? replyToId : '',
+              'X-File-Name': encodeURIComponent(fName),
+              'X-File-Mime': encodeURIComponent(f.type || 'application/octet-stream')
+            },
+            f,
+            (loaded, total) => {
+              const overallPct =
+                totalBytesAll > 0
+                  ? Math.round(((completedBytes + loaded) / totalBytesAll) * 100)
+                  : Math.round((loaded / Math.max(1, total)) * 100);
+              const label = t('uploadProgressFmt')
+                .replace('{cur}', String(i + 1))
+                .replace('{tot}', String(totalFiles))
+                .replace('{name}', fName)
+                .replace('{pct}', String(overallPct));
+              updateUploadProgressUI('chat', true, label, overallPct);
+            }
+          );
+          completedBytes += f.size || 0;
         }
+        updateUploadProgressUI('chat', false);
         await loadMessages({ scrollToBottom: true });
         await refreshBootstrap();
       } catch (err) {
+        updateUploadProgressUI('chat', false);
         showToast(err.message);
       }
     });
@@ -3019,8 +3140,118 @@
     renderPicker();
   }
 
+  function updateVaultBatchUI() {
+    const selectBtn = document.getElementById('btn-vault-select');
+    const bar = document.getElementById('vault-batch-bar');
+    const countEl = document.getElementById('vault-batch-count');
+    const validSet = new Set((state.vaultItems || []).map((it) => it.rel_path));
+    state.vaultSelectedPaths = (state.vaultSelectedPaths || []).filter((p) => validSet.has(p));
+    const count = state.vaultSelectedPaths.length;
+    if (selectBtn) {
+      selectBtn.classList.toggle('is-active', Boolean(state.vaultSelectionMode || count > 0));
+    }
+    if (!bar) return;
+    if (!state.vaultSelectionMode && count === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    if (countEl) {
+      countEl.textContent = t('selectedCount').replace('{n}', String(count));
+    }
+    const dis = count === 0;
+    const cutBtn = document.getElementById('btn-batch-cut');
+    const copyBtn = document.getElementById('btn-batch-copy');
+    const delBtn = document.getElementById('btn-batch-delete');
+    if (cutBtn) cutBtn.disabled = dis;
+    if (copyBtn) copyBtn.disabled = dis;
+    if (delBtn) delBtn.disabled = dis;
+  }
+
+  function clearVaultSelection() {
+    state.vaultSelectionMode = false;
+    state.vaultSelectedPaths = [];
+    updateVaultBatchUI();
+    renderVaultItems();
+  }
+
+  function toggleVaultItemSelection(relPath) {
+    if (!relPath) return;
+    const idx = state.vaultSelectedPaths.indexOf(relPath);
+    if (idx === -1) {
+      state.vaultSelectedPaths.push(relPath);
+    } else {
+      state.vaultSelectedPaths.splice(idx, 1);
+    }
+    updateVaultBatchUI();
+    renderVaultItems();
+  }
+
+  async function confirmDeleteSelectedVaultItems(paths) {
+    const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+    if (list.length === 0) return;
+    const wrap = document.createElement('div');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '12px';
+
+    const p = document.createElement('p');
+    p.style.fontSize = '13px';
+    p.textContent = t('confirmDeleteMany').replace('{n}', String(list.length));
+    wrap.appendChild(p);
+
+    const row = document.createElement('div');
+    row.style.display = 'flex';
+    row.style.gap = '8px';
+    row.style.justifyContent = 'flex-end';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-ghost';
+    cancelBtn.textContent = t('cancel');
+    cancelBtn.addEventListener('click', () => closeModal());
+    row.appendChild(cancelBtn);
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.className = 'btn btn-primary';
+    okBtn.style.background = 'var(--danger)';
+    okBtn.textContent = t('deleteItem');
+    okBtn.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/api/vault/delete-many', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ relPaths: list })
+        });
+        closeModal();
+        clearVaultSelection();
+        if (res && res.code === 'LOCKED' && res.blockingAncestor) {
+          promptVaultUnlock(res.blockingAncestor.relPath, () => confirmDeleteSelectedVaultItems(list));
+          return;
+        }
+        const delCount = (res && Array.isArray(res.deleted) && res.deleted.length) || list.length;
+        showToast(t('deletedCount').replace('{n}', String(delCount)));
+        await loadVaultList(state.vaultPath);
+      } catch (err) {
+        if (err.data && err.data.code === 'LOCKED') {
+          closeModal();
+          const blockRel = (err.data.blockingAncestor && err.data.blockingAncestor.relPath) || list[0];
+          promptVaultUnlock(blockRel, () => confirmDeleteSelectedVaultItems(list));
+        } else {
+          showToast(err.message);
+        }
+      }
+    });
+    row.appendChild(okBtn);
+    wrap.appendChild(row);
+    openModal(t('deleteItem'), wrap);
+  }
+
   async function loadVaultList(relPath) {
     state.vaultPath = relPath || '';
+    state.vaultSelectionMode = false;
+    state.vaultSelectedPaths = [];
     renderBreadcrumbs();
     const listEl = document.getElementById('vault-list');
 
@@ -3031,6 +3262,7 @@
         : '/api/vault/list?path=' + encodeURIComponent(state.vaultPath);
       const res = await apiFetch(url);
       state.vaultItems = res.items || [];
+      updateVaultBatchUI();
       renderVaultItems();
     } catch (err) {
       if (err.data && err.data.code === 'LOCKED') {
@@ -3241,6 +3473,9 @@
     try {
       const res = await apiFetch('/api/vault/properties?path=' + encodeURIComponent(item.rel_path));
       const n = res.node || item;
+      const totalSize = res.subtreeSize !== undefined ? res.subtreeSize : (n.subtreeSize !== undefined ? n.subtreeSize : 0);
+      const filesCount = res.fileCount !== undefined ? res.fileCount : (n.fileCount !== undefined ? n.fileCount : 0);
+      const foldersCount = res.folderCount !== undefined ? res.folderCount : (n.folderCount !== undefined ? n.folderCount : 0);
       const wrap = document.createElement('div');
       wrap.style.display = 'flex';
       wrap.style.flexDirection = 'column';
@@ -3250,7 +3485,10 @@
           <div class="att-name">${n.is_dir ? '📁' : '📄'} ${escapeHtml(n.name)}</div>
           <div class="att-meta">${escapeHtml(t('pathLabel'))}: /${escapeHtml(n.rel_path)}</div>
           <div class="att-meta">${escapeHtml(t('owner'))}: ${escapeHtml(res.ownerName || '—')}</div>
-          ${n.is_dir ? '' : `<div class="att-meta">${escapeHtml(t('sizeLabel'))}: ${escapeHtml(formatBytes(n.size))}</div>`}
+          ${n.is_dir ? `
+            <div class="att-meta">${escapeHtml(t('folderSizeLabel'))}: ${escapeHtml(formatBytes(totalSize))}</div>
+            <div class="att-meta">${escapeHtml(t('filesCountLabel'))}: ${escapeHtml(String(filesCount))} • ${escapeHtml(t('subfoldersCountLabel'))}: ${escapeHtml(String(foldersCount))}</div>
+          ` : `<div class="att-meta">${escapeHtml(t('sizeLabel'))}: ${escapeHtml(formatBytes(n.size))}</div>`}
         </div>
       `;
       openModal(t('properties'), wrap);
@@ -3350,6 +3588,11 @@
     };
 
     if (!item) {
+      addAction('☑️', t('selectMode'), () => {
+        state.vaultSelectionMode = true;
+        updateVaultBatchUI();
+        renderVaultItems();
+      });
       addAction('📁', t('newFolder'), openNewVaultFolderModal);
       addAction('⬆️', t('uploadPhoto').replace('صورة', '').trim() || 'Upload', () => {
         document.getElementById('vault-upload-input').click();
@@ -3360,6 +3603,34 @@
       addAction('↻', t('refresh'), () => loadVaultList(state.vaultPath));
       return frag;
     }
+
+    if (state.vaultSelectedPaths && state.vaultSelectedPaths.length > 1 && state.vaultSelectedPaths.includes(item.rel_path)) {
+      const selPaths = state.vaultSelectedPaths.slice();
+      addAction('✂️', `${t('cut')} (${selPaths.length})`, () => {
+        state.vaultClipboard = { op: 'cut', paths: selPaths };
+        updateVaultPasteButton();
+        clearVaultSelection();
+        showToast(t('cutToClipboard'));
+      });
+      addAction('📄', `${t('copy')} (${selPaths.length})`, () => {
+        state.vaultClipboard = { op: 'copy', paths: selPaths };
+        updateVaultPasteButton();
+        clearVaultSelection();
+        showToast(t('copiedToClipboard'));
+      });
+      addAction('🗑️', `${t('deleteItem')} (${selPaths.length})`, () => confirmDeleteSelectedVaultItems(selPaths), true);
+      addAction('✕', t('clearSelection'), clearVaultSelection);
+      return frag;
+    }
+
+    addAction('☑️', t('selectMode'), () => {
+      state.vaultSelectionMode = true;
+      if (!state.vaultSelectedPaths.includes(item.rel_path)) {
+        state.vaultSelectedPaths.push(item.rel_path);
+      }
+      updateVaultBatchUI();
+      renderVaultItems();
+    });
 
     addAction(
       item.is_dir ? '📂' : '👁️',
@@ -3431,20 +3702,33 @@
 
   function renderVaultItems() {
     const listEl = document.getElementById('vault-list');
+    updateVaultBatchUI();
     if (!state.vaultItems || state.vaultItems.length === 0) {
       listEl.innerHTML = `<div class="center-card muted">${escapeHtml(t('emptyFiles'))}</div>`;
       return;
     }
+
+    const showChecks = Boolean(state.vaultSelectionMode || (state.vaultSelectedPaths && state.vaultSelectedPaths.length > 0));
+    const selSet = new Set(state.vaultSelectedPaths || []);
 
     listEl.innerHTML = state.vaultItems.map((item) => {
       const icon = item.is_dir ? '📁' : '📄';
       const lockBadge = (item.isProtected || item.has_password || item.perm_mode === 'private' || item.perm_mode === 'custom') ? ' 🔒' : '';
       const presence = state.presenceMap && state.presenceMap[item.rel_path];
       const presHtml = presence && presence.length > 0 ? `<span class="badge">${presence.length}</span>` : '';
-      const sub = item.is_dir ? t('folderLabel') : formatBytes(item.size);
+      const sub = item.is_dir
+        ? (item.subtreeSize > 0
+            ? `${formatBytes(item.subtreeSize)} • ${(item.fileCount || 0) + (item.folderCount || 0)}`
+            : t('folderLabel'))
+        : formatBytes(item.size);
       const dlHref = `/api/vault/download?path=${encodeURIComponent(item.rel_path)}&token=${encodeURIComponent(state.token)}`;
+      const isChecked = selSet.has(item.rel_path);
+      const checkHtml = showChecks
+        ? `<button type="button" class="vault-check js-vault-check ${isChecked ? 'checked' : ''}" aria-label="select">${isChecked ? '✓' : ''}</button>`
+        : '';
 
-      return `<div class="list-item vault-item-row" data-rel-path="${escapeHtml(item.rel_path)}" data-is-dir="${item.is_dir ? '1' : '0'}">
+      return `<div class="list-item vault-item-row ${isChecked ? 'selected' : ''}" data-rel-path="${escapeHtml(item.rel_path)}" data-is-dir="${item.is_dir ? '1' : '0'}">
+        ${checkHtml}
         <div class="avatar sm">${icon}</div>
         <div class="item-body">
           <div class="item-top">
@@ -3491,6 +3775,15 @@
         }
       };
 
+      const checkBtn = el.querySelector('.js-vault-check');
+      if (checkBtn) {
+        checkBtn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleVaultItemSelection(rel);
+        });
+      }
+
       const moreBtn = el.querySelector('.js-vault-more');
       if (moreBtn) {
         moreBtn.addEventListener('click', (ev) => {
@@ -3503,6 +3796,10 @@
 
       el.addEventListener('click', () => {
         if (suppressClickUntil > Date.now()) return;
+        if (state.vaultSelectionMode || (state.vaultSelectedPaths && state.vaultSelectedPaths.length > 0)) {
+          toggleVaultItemSelection(rel);
+          return;
+        }
         if (isDir) {
           state.vaultSearchQuery = '';
           document.getElementById('vault-search-input').value = '';
@@ -3735,21 +4032,49 @@
         ? Array.from(fileOrFiles)
         : (fileOrFiles ? [fileOrFiles] : []);
     if (files.length === 0) return;
-    showToast(t('uploading'));
+    const totalFiles = files.length;
+    const totalBytesAll = files.reduce((s, f) => s + (f.size || 0), 0);
+    let completedBytes = 0;
     try {
-      const form = new FormData();
-      form.append('targetParentPath', state.vaultPath || '');
-      form.append('conflictStrategy', 'keep_both');
-      for (let i = 0; i < files.length; i++) {
+      for (let i = 0; i < totalFiles; i++) {
         const f = files[i];
-        form.append('files', f, f.name || ('upload_' + Date.now()));
+        const fName = f.name || ('upload_' + Date.now());
+        await xhrStreamUpload(
+          '/api/vault/upload-stream',
+          {
+            'X-Target-Parent-Path': encodeURIComponent(state.vaultPath || ''),
+            'X-Conflict-Strategy': 'keep_both',
+            'X-File-Name': encodeURIComponent(fName)
+          },
+          f,
+          (loaded, total) => {
+            const overallPct =
+              totalBytesAll > 0
+                ? Math.round(((completedBytes + loaded) / totalBytesAll) * 100)
+                : Math.round((loaded / Math.max(1, total)) * 100);
+            const label = t('uploadProgressFmt')
+              .replace('{cur}', String(i + 1))
+              .replace('{tot}', String(totalFiles))
+              .replace('{name}', fName)
+              .replace('{pct}', String(overallPct));
+            updateUploadProgressUI('vault', true, label, overallPct);
+          }
+        );
+        completedBytes += f.size || 0;
       }
-      await apiFetch('/api/vault/upload', { method: 'POST', body: form });
+      updateUploadProgressUI('vault', false);
       showToast(t('uploaded'));
       await loadVaultList(state.vaultPath);
     } catch (err) {
-      if (err.status === 403) showToast(t('noWritePerm'));
-      else showToast(t('uploadFailed') + ': ' + err.message);
+      updateUploadProgressUI('vault', false);
+      if (err.data && err.data.code === 'LOCKED') {
+        const blockRel = (err.data.blockingAncestor && err.data.blockingAncestor.relPath) || state.vaultPath;
+        promptVaultUnlock(blockRel, () => handleVaultUpload(files));
+      } else if (err.status === 403) {
+        showToast(t('noWritePerm'));
+      } else {
+        showToast(t('uploadFailed') + ': ' + err.message);
+      }
     }
   }
 
@@ -4008,6 +4333,40 @@
       state.vaultSearchQuery = ev.target.value;
       loadVaultList(state.vaultPath);
     });
+    document.getElementById('btn-vault-select').addEventListener('click', () => {
+      if (state.vaultSelectionMode || (state.vaultSelectedPaths && state.vaultSelectedPaths.length > 0)) {
+        clearVaultSelection();
+      } else {
+        state.vaultSelectionMode = true;
+        updateVaultBatchUI();
+        renderVaultItems();
+      }
+    });
+    document.getElementById('btn-batch-all').addEventListener('click', () => {
+      state.vaultSelectionMode = true;
+      state.vaultSelectedPaths = (state.vaultItems || []).map((it) => it.rel_path);
+      updateVaultBatchUI();
+      renderVaultItems();
+    });
+    document.getElementById('btn-batch-cut').addEventListener('click', () => {
+      if (!state.vaultSelectedPaths || state.vaultSelectedPaths.length === 0) return;
+      state.vaultClipboard = { op: 'cut', paths: state.vaultSelectedPaths.slice() };
+      updateVaultPasteButton();
+      clearVaultSelection();
+      showToast(t('cutToClipboard'));
+    });
+    document.getElementById('btn-batch-copy').addEventListener('click', () => {
+      if (!state.vaultSelectedPaths || state.vaultSelectedPaths.length === 0) return;
+      state.vaultClipboard = { op: 'copy', paths: state.vaultSelectedPaths.slice() };
+      updateVaultPasteButton();
+      clearVaultSelection();
+      showToast(t('copiedToClipboard'));
+    });
+    document.getElementById('btn-batch-delete').addEventListener('click', () => {
+      if (!state.vaultSelectedPaths || state.vaultSelectedPaths.length === 0) return;
+      confirmDeleteSelectedVaultItems(state.vaultSelectedPaths.slice());
+    });
+    document.getElementById('btn-batch-cancel').addEventListener('click', clearVaultSelection);
     document.getElementById('btn-vault-paste').addEventListener('click', () => {
       pasteVaultClipboard(state.vaultPath || '');
     });

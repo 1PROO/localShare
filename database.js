@@ -2122,10 +2122,79 @@ class TwinSyncDatabase {
   deleteVaultNodeSubtree(relPath) {
     const norm = normalizeRelPath(relPath);
     if (!norm) return 0;
+    const escaped = norm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
     const info = this.db.prepare(
-      'DELETE FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ?'
-    ).run(norm, `${norm}/%`);
+      "DELETE FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'"
+    ).run(norm, `${escaped}/%`);
     return info.changes;
+  }
+
+  getVaultSubtreeStats(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) {
+      const row = this.db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN is_dir = 0 THEN size ELSE 0 END), 0) AS totalSize,
+          COALESCE(SUM(CASE WHEN is_dir = 0 THEN 1 ELSE 0 END), 0) AS fileCount,
+          COALESCE(SUM(CASE WHEN is_dir = 1 THEN 1 ELSE 0 END), 0) AS folderCount
+        FROM vault_nodes
+      `).get();
+      return {
+        totalSize: Number(row?.totalSize || 0),
+        fileCount: Number(row?.fileCount || 0),
+        folderCount: Number(row?.folderCount || 0),
+      };
+    }
+    const escaped = norm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const row = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN is_dir = 0 THEN size ELSE 0 END), 0) AS totalSize,
+        COALESCE(SUM(CASE WHEN is_dir = 0 THEN 1 ELSE 0 END), 0) AS fileCount,
+        COALESCE(SUM(CASE WHEN is_dir = 1 THEN 1 ELSE 0 END), 0) AS folderCount
+      FROM vault_nodes
+      WHERE rel_path LIKE ? ESCAPE '\\'
+    `).get(`${escaped}/%`);
+    return {
+      totalSize: Number(row?.totalSize || 0),
+      fileCount: Number(row?.fileCount || 0),
+      folderCount: Number(row?.folderCount || 0),
+    };
+  }
+
+  getVaultChildFolderStatsMap(parentPath = '') {
+    const norm = normalizeRelPath(parentPath);
+    const map = new Map();
+    const prefix = norm ? `${norm}/` : '';
+    const rows = norm
+      ? (() => {
+          const escaped = norm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+          return this.db
+            .prepare("SELECT rel_path, is_dir, size FROM vault_nodes WHERE rel_path LIKE ? ESCAPE '\\'")
+            .all(`${escaped}/%`);
+        })()
+      : this.db.prepare('SELECT rel_path, is_dir, size FROM vault_nodes').all();
+
+    for (const r of rows) {
+      const rp = String(r.rel_path || '');
+      const rest = prefix ? (rp.startsWith(prefix) ? rp.slice(prefix.length) : '') : rp;
+      if (!rest) continue;
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx === -1) continue; // direct child itself, only aggregate descendants inside child folders
+      const topChildName = rest.slice(0, slashIdx);
+      const childFolderRel = prefix ? `${prefix}${topChildName}` : topChildName;
+      let stats = map.get(childFolderRel);
+      if (!stats) {
+        stats = { totalSize: 0, fileCount: 0, folderCount: 0 };
+        map.set(childFolderRel, stats);
+      }
+      if (r.is_dir) {
+        stats.folderCount += 1;
+      } else {
+        stats.fileCount += 1;
+        stats.totalSize += Number(r.size || 0);
+      }
+    }
+    return map;
   }
 
   renameVaultNodeSubtree(oldRelPath, newRelPath, actorUuid = null) {
@@ -2136,17 +2205,18 @@ class TwinSyncDatabase {
     }
     const now = Date.now();
     const updatedNodes = [];
+    const oldEscaped = oldNorm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 
     const tx = this.db.transaction(() => {
       const subtree = this.db.prepare(
-        'SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ORDER BY rel_path ASC'
-      ).all(oldNorm, `${oldNorm}/%`);
+        "SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\' ORDER BY rel_path ASC"
+      ).all(oldNorm, `${oldEscaped}/%`);
 
       if (subtree.length === 0) return;
 
       this.db.prepare(
-        'DELETE FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ?'
-      ).run(oldNorm, `${oldNorm}/%`);
+        "DELETE FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'"
+      ).run(oldNorm, `${oldEscaped}/%`);
 
       const insertStmt = this.db.prepare(`
         INSERT OR REPLACE INTO vault_nodes (

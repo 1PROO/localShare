@@ -238,16 +238,20 @@ function triggerBrowserDownload(url, fileName = '', { openInline = false } = {})
   document.body.removeChild(a);
 }
 
-function pickBrowserFiles({ multiple = true, accept = '' } = {}) {
+function pickBrowserFiles({ multiple = true, accept = '', directory = false } = {}) {
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.multiple = Boolean(multiple);
+    input.multiple = Boolean(multiple || directory);
+    if (directory) {
+      input.webkitdirectory = true;
+      input.directory = true;
+    }
     const isAndroid =
       typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
     if (accept) {
       input.accept = accept;
-    } else if (isAndroid) {
+    } else if (isAndroid && !directory) {
       input.accept = 'application/octet-stream,application/*,text/*,image/*,video/*,audio/*';
     }
     input.style.position = 'fixed';
@@ -287,33 +291,102 @@ function pickBrowserFiles({ multiple = true, accept = '' } = {}) {
   });
 }
 
-function extractFileList(filesOrPaths) {
-  return Array.from(filesOrPaths || []).filter(
-    (item) => item instanceof File || item instanceof Blob
-  );
+function extractUploadEntries(filesOrEntries) {
+  const out = [];
+  for (const item of Array.from(filesOrEntries || [])) {
+    if (item instanceof File || item instanceof Blob) {
+      const rel = item.webkitRelativePath ? String(item.webkitRelativePath) : '';
+      const norm = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+      const idx = norm.lastIndexOf('/');
+      const relDir = idx !== -1 ? norm.slice(0, idx) : '';
+      out.push({ file: item, name: item.name || `upload_${Date.now()}`, relDir });
+    } else if (item && (item.file instanceof File || item.file instanceof Blob)) {
+      const rawDir = String(item.relDir || item.relativeDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      out.push({
+        file: item.file,
+        name: item.name || item.file.name || `upload_${Date.now()}`,
+        relDir: rawDir
+      });
+    }
+  }
+  return out;
+}
+
+function xhrStreamUpload(url, file, headers = {}, onProgress = null) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    if (bridgeState.token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${bridgeState.token}`);
+    }
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v !== undefined && v !== null) {
+        xhr.setRequestHeader(k, String(v));
+      }
+    }
+    if (xhr.upload && typeof onProgress === 'function') {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+    }
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+      if (xhr.status === 401) {
+        clearSession(true);
+        reject(new Error('Unauthorized'));
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data || { ok: true });
+      } else if (data && data.ok === false) {
+        resolve(data);
+      } else {
+        reject(new Error(data?.error || `HTTP ${xhr.status}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.onabort = () => reject(new Error('Upload aborted'));
+    xhr.send(file);
+  });
 }
 
 async function uploadFilesToChat(convId, fileList, caption = '', replyToId = null) {
-  const files = extractFileList(fileList);
-  if (!convId || files.length === 0) {
+  const entries = extractUploadEntries(fileList);
+  if (!convId || entries.length === 0) {
     return { ok: false, error: 'No files selected' };
   }
 
+  const totalBytes = entries.reduce((acc, e) => acc + (Number(e.file.size) || 0), 0);
+  let completedBytes = 0;
   const sentMessages = [];
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const form = new FormData();
-    form.append('conversationId', convId);
-    if (i === 0 && caption) form.append('caption', caption);
-    if (i === 0 && replyToId) form.append('replyToId', replyToId);
-    form.append('files', file, file.name || `upload_${Date.now()}`);
 
-    const res = await apiRequest('/api/chat/upload', {
-      method: 'POST',
-      body: form,
-      allowStructuredErrors: true
+  for (let i = 0; i < entries.length; i++) {
+    const { file, name } = entries[i];
+    const headers = {
+      'X-Conversation-Id': convId,
+      'X-File-Name': encodeURIComponent(name),
+      'X-File-Mime': encodeURIComponent(file.type || 'application/octet-stream')
+    };
+    if (i === 0 && caption) headers['X-Caption'] = encodeURIComponent(caption);
+    if (i === 0 && replyToId) headers['X-Reply-To-Id'] = replyToId;
+
+    const res = await xhrStreamUpload('/api/chat/upload-stream', file, headers, (loaded) => {
+      const overallLoaded = completedBytes + loaded;
+      const percent = totalBytes > 0 ? Math.min(100, Math.round((overallLoaded / totalBytes) * 100)) : 100;
+      emitLocalEvent('transfer:progress', { fileName: name, percent, active: true });
     });
+
+    completedBytes += Number(file.size) || 0;
     if (res && res.ok === false) {
+      emitLocalEvent('transfer:progress', null);
       return res;
     }
     if (Array.isArray(res?.messages)) {
@@ -323,31 +396,178 @@ async function uploadFilesToChat(convId, fileList, caption = '', replyToId = nul
     }
   }
 
+  emitLocalEvent('transfer:progress', null);
   return { ok: true, messages: sentMessages };
 }
 
-async function uploadFilesToVault(fileList, targetParentPath = '', conflictStrategy = 'prompt') {
-  const files = extractFileList(fileList);
-  if (files.length === 0) {
+async function uploadFilesToVault(fileList, targetParentPath = '', conflictStrategy = 'prompt', extraDirs = []) {
+  const entries = extractUploadEntries(fileList);
+  const dirsList = Array.isArray(extraDirs) ? extraDirs.filter(Boolean) : [];
+  if (entries.length === 0 && dirsList.length === 0) {
     return { ok: false, error: 'No files selected' };
   }
 
-  const form = new FormData();
-  form.append('targetParentPath', targetParentPath || '');
-  form.append('conflictStrategy', conflictStrategy || 'prompt');
-  for (const file of files) {
-    form.append('files', file, file.name || `upload_${Date.now()}`);
+  const topNamesSet = new Set();
+  for (const e of entries) {
+    const top = e.relDir ? e.relDir.split('/')[0] : e.name;
+    if (top) topNamesSet.add(top);
+  }
+  for (const d of dirsList) {
+    const top = String(d).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/')[0];
+    if (top) topNamesSet.add(top);
   }
 
-  const res = await apiRequest('/api/vault/upload', {
-    method: 'POST',
-    body: form,
-    allowStructuredErrors: true
-  });
-  if (res?.conflict) {
-    return { ...res, osPaths: files };
+  if (conflictStrategy === 'prompt') {
+    const checkRes = await apiRequest('/api/vault/check-conflicts', {
+      method: 'POST',
+      body: {
+        targetParentPath: targetParentPath || '',
+        names: Array.from(topNamesSet)
+      },
+      allowStructuredErrors: true
+    });
+    if (checkRes && checkRes.ok === false) {
+      return checkRes;
+    }
+    if (checkRes?.conflict) {
+      return { ...checkRes, osPaths: fileList, extraDirs: dirsList };
+    }
   }
-  return res;
+
+  const totalFiles = entries.length;
+  const totalBytes = entries.reduce((acc, e) => acc + (Number(e.file.size) || 0), 0);
+  let completedBytes = 0;
+  let processedFiles = 0;
+  const imported = [];
+  const failedFiles = [];
+
+  emitLocalEvent('vault:upload-progress', {
+    active: true,
+    phase: 'importing',
+    currentName: entries[0]?.name || dirsList[0] || '',
+    processedFiles: 0,
+    totalFiles,
+    processedBytes: 0,
+    totalBytes,
+    percent: 0,
+    errorCount: 0
+  });
+
+  try {
+    for (const dirRel of dirsList) {
+      await apiRequest('/api/vault/ensure-folder', {
+        method: 'POST',
+        body: { targetParentPath: targetParentPath || '', folderRelPath: dirRel },
+        allowStructuredErrors: true
+      });
+    }
+
+    const mappedTopNames = new Map();
+    const effectiveStrategy = conflictStrategy === 'prompt' ? 'keep_both' : conflictStrategy;
+
+    for (const entry of entries) {
+      let effectiveRelDir = entry.relDir;
+      let fileStrategy = effectiveStrategy;
+
+      if (effectiveRelDir && conflictStrategy === 'keep_both') {
+        const parts = effectiveRelDir.split('/');
+        const rootName = parts[0];
+        if (!mappedTopNames.has(rootName)) {
+          const checkRoot = await apiRequest('/api/vault/check-conflicts', {
+            method: 'POST',
+            body: { targetParentPath: targetParentPath || '', names: [rootName] },
+            allowStructuredErrors: true
+          });
+          if (checkRoot?.conflict) {
+            let idx = 2;
+            let cand = `${rootName} (${idx})`;
+            while (true) {
+              const chk = await apiRequest('/api/vault/check-conflicts', {
+                method: 'POST',
+                body: { targetParentPath: targetParentPath || '', names: [cand] },
+                allowStructuredErrors: true
+              });
+              if (!chk?.conflict) break;
+              idx += 1;
+              cand = `${rootName} (${idx})`;
+            }
+            mappedTopNames.set(rootName, cand);
+          } else {
+            mappedTopNames.set(rootName, rootName);
+          }
+        }
+        parts[0] = mappedTopNames.get(rootName);
+        effectiveRelDir = parts.join('/');
+        fileStrategy = 'overwrite';
+      } else if (effectiveRelDir && conflictStrategy === 'overwrite') {
+        fileStrategy = 'overwrite';
+      }
+
+      try {
+        const res = await xhrStreamUpload(
+          '/api/vault/upload-stream',
+          entry.file,
+          {
+            'X-File-Name': encodeURIComponent(entry.name),
+            'X-Target-Parent-Path': encodeURIComponent(targetParentPath || ''),
+            'X-Relative-Dir': encodeURIComponent(effectiveRelDir || ''),
+            'X-Conflict-Strategy': fileStrategy
+          },
+          (loaded) => {
+            const overall = completedBytes + loaded;
+            const percent = totalBytes > 0 ? Math.min(100, Math.round((overall / totalBytes) * 100)) : 100;
+            emitLocalEvent('vault:upload-progress', {
+              active: true,
+              phase: 'importing',
+              currentName: entry.name,
+              processedFiles,
+              totalFiles,
+              processedBytes: overall,
+              totalBytes,
+              percent,
+              errorCount: failedFiles.length
+            });
+          }
+        );
+
+        completedBytes += Number(entry.file.size) || 0;
+        processedFiles += 1;
+        if (res && res.ok === false) {
+          if (res.code === 'LOCKED' || res.code === 'FORBIDDEN' || res.code === 'FILE_LOCKED_LIVE_EDIT') {
+            emitLocalEvent('vault:upload-progress', { active: false, phase: 'error', percent: 0, errorCount: 1 });
+            return res;
+          }
+          failedFiles.push({ path: entry.name, error: res.error || 'Upload failed' });
+        } else if (Array.isArray(res?.imported)) {
+          imported.push(...res.imported);
+        }
+      } catch (err) {
+        completedBytes += Number(entry.file.size) || 0;
+        processedFiles += 1;
+        failedFiles.push({ path: entry.name, error: err?.message || 'Upload failed' });
+      }
+    }
+
+    emitLocalEvent('vault:upload-progress', {
+      active: false,
+      phase: failedFiles.length > 0 && imported.length === 0 ? 'error' : 'done',
+      currentName: entries[entries.length - 1]?.name || '',
+      processedFiles,
+      totalFiles,
+      processedBytes: totalBytes,
+      totalBytes,
+      percent: 100,
+      errorCount: failedFiles.length
+    });
+
+    if (imported.length === 0 && dirsList.length === 0 && failedFiles.length > 0) {
+      return { ok: false, error: failedFiles[0].error, failedFiles };
+    }
+    return { ok: true, imported, failedFiles, totalFiles, totalBytes };
+  } catch (err) {
+    emitLocalEvent('vault:upload-progress', { active: false, phase: 'error', percent: 0, errorCount: 1 });
+    return { ok: false, error: err?.message || 'Upload failed' };
+  }
 }
 
 function extractTokenInput(raw) {
@@ -775,6 +995,13 @@ function buildWebApi() {
         allowStructuredErrors: true
       }),
 
+    vaultDeleteManyToTrash: (relPaths) =>
+      apiRequest('/api/vault/delete-many', {
+        method: 'POST',
+        body: { relPaths: Array.isArray(relPaths) ? relPaths : [] },
+        allowStructuredErrors: true
+      }),
+
     vaultOpenFile: async (relPath) => {
       const cleanPath = String(relPath || '');
       const fileName = cleanPath.split('/').pop() || 'download';
@@ -798,8 +1025,16 @@ function buildWebApi() {
       return uploadFilesToVault(files, targetParentPath, 'prompt');
     },
 
-    vaultUploadOsPaths: (filesOrPaths, targetParentPath = '', conflictStrategy = 'prompt') =>
-      uploadFilesToVault(filesOrPaths, targetParentPath, conflictStrategy),
+    vaultUploadFolderFromDialog: async (targetParentPath = '') => {
+      const files = await pickBrowserFiles({ multiple: true, directory: true });
+      if (!files || files.length === 0) {
+        return { ok: false, canceled: true };
+      }
+      return uploadFilesToVault(files, targetParentPath, 'prompt');
+    },
+
+    vaultUploadOsPaths: (filesOrPaths, targetParentPath = '', conflictStrategy = 'prompt', extraDirs = []) =>
+      uploadFilesToVault(filesOrPaths, targetParentPath, conflictStrategy, extraDirs),
 
     vaultSaveCopyAs: async (relPath) => {
       const cleanPath = String(relPath || '');

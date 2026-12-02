@@ -2669,6 +2669,165 @@ async function runTests() {
       );
     });
 
+    // -------------------------------------------------------------------------
+    // 26. Large Upload Streaming, Deep Folder Import & Size, Nested Delete & Multi-Select
+    // -------------------------------------------------------------------------
+    await runStep('26. Streaming uploads, deep nested folder import/size/delete & multi-select parity', async () => {
+      const http = require('http');
+
+      // 1. Deeply nested OS folder import + progress events + recursive subtree stats
+      const nestRoot = path.join(tempWorkDir, 'NestedUpload_Root');
+      const level2 = path.join(nestRoot, 'Level2');
+      const level3 = path.join(level2, 'Level3');
+      const emptySub = path.join(nestRoot, 'EmptySub');
+      fs.mkdirSync(level3, { recursive: true });
+      fs.mkdirSync(emptySub, { recursive: true });
+      fs.writeFileSync(path.join(nestRoot, 'root_file.txt'), 'hello-root', 'utf8'); // 10 bytes
+      fs.writeFileSync(path.join(level3, 'deep_leaf.bin'), Buffer.alloc(4096, 7)); // 4096 bytes
+
+      const progressEvents = [];
+      const onProg = (ev) => progressEvents.push(ev);
+      sandboxA.on('vault:upload-progress', onProg);
+      const importRes = await sandboxA.importOsPathsToVault(
+        [nestRoot],
+        '',
+        'overwrite',
+        idA.uuid,
+        unlockedA
+      );
+      sandboxA.removeListener('vault:upload-progress', onProg);
+
+      assert.strictEqual(importRes.ok, true);
+      assert(
+        progressEvents.some((e) => e.phase === 'importing') &&
+          progressEvents.some((e) => e.phase === 'done'),
+        'importOsPathsToVault must emit upload progress and completion events'
+      );
+
+      const dirList = meshA.listDirectory('', idA.uuid, unlockedA);
+      assert.strictEqual(dirList.ok, true);
+      const uploadedFolder = dirList.items.find((n) => n.name === 'NestedUpload_Root');
+      assert(uploadedFolder && uploadedFolder.is_dir, 'Uploaded root folder must exist in Vault');
+      assert.strictEqual(uploadedFolder.subtreeSize, 4106, 'Folder subtreeSize must equal recursive bytes');
+      assert.strictEqual(uploadedFolder.fileCount, 2, 'Folder fileCount must count nested files');
+      assert.strictEqual(uploadedFolder.folderCount, 3, 'Folder folderCount must count all nested subfolders');
+
+      const previewFolder = await sandboxA.getFilePreviewData(
+        'NestedUpload_Root',
+        idA.uuid,
+        unlockedA
+      );
+      assert.strictEqual(previewFolder.kind, 'folder');
+      assert.strictEqual(previewFolder.totalSize, 4106);
+      assert.strictEqual(previewFolder.fileCount, 2);
+      assert.strictEqual(previewFolder.folderCount, 3);
+
+      // 2. Wildcard-safe nested folder deletion + delete-many API
+      // Also verify '%' in folder name doesn't escape subtree scope
+      const safeFileSrc = path.join(tempWorkDir, 'stay.txt');
+      const byeFileSrc = path.join(tempWorkDir, 'inner.txt');
+      fs.writeFileSync(safeFileSrc, 'safe', 'utf8');
+      fs.writeFileSync(byeFileSrc, 'bye', 'utf8');
+      meshA.createFolder('', '100%_KeepSafe', idA.uuid, unlockedA);
+      await sandboxA.importOsPathsToVault([safeFileSrc], '100%_KeepSafe', 'overwrite', idA.uuid, unlockedA);
+      meshA.createFolder('', '100_WildcardTest', idA.uuid, unlockedA);
+      meshA.createFolder('100_WildcardTest', 'SubA', idA.uuid, unlockedA);
+      await sandboxA.importOsPathsToVault([byeFileSrc], '100_WildcardTest/SubA', 'overwrite', idA.uuid, unlockedA);
+
+      meshA.deleteToTrash('100_WildcardTest', idA.uuid, unlockedA);
+      assert(dbA.getVaultNode('100%_KeepSafe/stay.txt'), 'Wildcard SQL LIKE escaping must preserve 100%_KeepSafe');
+      assert(!dbA.getVaultNode('100_WildcardTest/SubA/inner.txt'), 'Nested folder deletion must delete subtree');
+
+      meshA.deleteToTrash('NestedUpload_Root', idA.uuid, unlockedA);
+      assert(!dbA.getVaultNode('NestedUpload_Root/Level2/Level3/deep_leaf.bin'), 'Deeply nested folder deleteToTrash must succeed');
+      assert(!fs.existsSync(path.join(vaultA.filesDir, 'NestedUpload_Root')), 'Deleted nested folder must be removed from files dir');
+
+      // 3. Streaming raw endpoints (/api/vault/upload-stream & /api/chat/upload-stream) + /api/vault/delete-many + properties subtree stats
+      assert.strictEqual(mobileA.server.requestTimeout, 0, 'mobileServer must disable requestTimeout for huge uploads');
+      const streamPayload = Buffer.alloc(128 * 1024, 0x41); // 128 KB streamed binary
+      const rawPost = (reqPath, headers, buf) =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port: mobilePortA,
+              path: reqPath,
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${mobileA.sessionToken}`,
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': buf.length,
+                ...headers,
+              },
+            },
+            (res) => {
+              let raw = '';
+              res.setEncoding('utf8');
+              res.on('data', (c) => (raw += c));
+              res.on('end', () => {
+                try {
+                  resolve({ status: res.statusCode, data: JSON.parse(raw) });
+                } catch (e) {
+                  reject(new Error(`Invalid JSON (${res.statusCode}): ${raw}`));
+                }
+              });
+            }
+          );
+          req.on('error', reject);
+          req.write(buf);
+          req.end();
+        });
+
+      const vStreamRes = await rawPost(
+        '/api/vault/upload-stream',
+        {
+          'X-Target-Parent-Path': '',
+          'X-Relative-Dir': encodeURIComponent('StreamFolder/Sub'),
+          'X-Conflict-Strategy': 'overwrite',
+          'X-File-Name': encodeURIComponent('streamed_installer.exe'),
+        },
+        streamPayload
+      );
+      assert.strictEqual(vStreamRes.status, 200);
+      assert.strictEqual(vStreamRes.data.ok, true);
+
+      const propRes = await httpRequest(mobilePortA, 'GET', '/api/vault/properties?path=' + encodeURIComponent('StreamFolder'), {
+        token: mobileA.sessionToken,
+      });
+      assert.strictEqual(propRes.status, 200);
+      assert.strictEqual(propRes.data.subtreeSize, streamPayload.length);
+      assert.strictEqual(propRes.data.fileCount, 1);
+
+      const cStreamRes = await rawPost(
+        '/api/chat/upload-stream',
+        {
+          'X-Conversation-Id': '',
+          'X-Send-Message': 'false',
+          'X-File-Name': encodeURIComponent('chat_large_stream.bin'),
+          'X-File-Mime': 'application/octet-stream',
+        },
+        streamPayload
+      );
+      assert.strictEqual(cStreamRes.status, 200);
+      assert.strictEqual(cStreamRes.data.attachment.size, streamPayload.length);
+
+      const delManyRes = await httpRequest(mobilePortA, 'POST', '/api/vault/delete-many', {
+        token: mobileA.sessionToken,
+        body: { relPaths: ['StreamFolder', '100%_KeepSafe'] },
+      });
+      assert.strictEqual(delManyRes.status, 200);
+      assert.strictEqual(delManyRes.data.deleted.length, 2);
+
+      // 4. Desktop & Mobile UI parity checks for multi-select, folder upload & progress bar
+      const fmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'FileManager.jsx'), 'utf8');
+      const mobileHtml = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'index.html'), 'utf8');
+      const mobileJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
+      assert(fmSrc.includes('collectDroppedWebEntries') && fmSrc.includes('vaultUploadFolder'), 'FileManager.jsx must support folder upload & recursive drag drop');
+      assert(fmSrc.includes('activeSelectionPaths') && fmSrc.includes('handleDeleteMany'), 'FileManager.jsx must support multi-select & batch deletion');
+      assert(mobileHtml.includes('id="vault-batch-bar"') && mobileHtml.includes('id="vault-upload-progress"'), 'Mobile HTML must include batch selection bar & upload progress bar');
+      assert(mobileJs.includes('/api/vault/upload-stream') && mobileJs.includes('/api/vault/delete-many'), 'Mobile app.js must use streaming upload & batch delete');
+    });
+
     console.log(`\nALL ${passed} INTEGRATION TEST SUITES PASSED (100%)!`);
   } finally {
     try { if (sandboxA) await sandboxA.cleanupAll(); } catch (_) {}
