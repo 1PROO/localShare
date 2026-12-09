@@ -8,10 +8,17 @@ const http = require('http');
 const crypto = require('crypto');
 const assert = require('assert');
 const WebSocket = require('ws');
+const AdmZip = require('adm-zip');
 
 const { TwinSyncDatabase } = require('../database');
 const { MeshNetwork, parseManualPeerEntry } = require('../meshNetwork');
-const { SandboxManager } = require('../sandboxManager');
+const {
+  SandboxManager,
+  zipDirectoryFast,
+  extractZipSafe,
+  decodeZipEntryName,
+  normalizeLegacyZipUtf8IfNeeded,
+} = require('../sandboxManager');
 const { MobileServer, classifyAdapter } = require('../mobileServer');
 const { sanitizeIdentityForDesktop } = require('../main');
 const {
@@ -1750,27 +1757,28 @@ async function runTests() {
     });
 
     // -------------------------------------------------------------------------
-    // 19. Mobile Web Portal Thread Visibility Integrity
+    // 19. Legacy Mobile UI Removal & Always-Desktop Web Portal Integrity
     // -------------------------------------------------------------------------
-    await runStep('19. Mobile Web Portal Thread Visibility Integrity (#thread-active-content)', async () => {
-      const mobileHtml = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'index.html'), 'utf8');
-      const mobileCss = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'styles.css'), 'utf8');
-      const mobileJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
+    await runStep('19. Legacy Mobile UI Removed & Always-Desktop Web Portal Parity', async () => {
+      assert(
+        !fs.existsSync(path.join(__dirname, '..', 'src', 'mobile')),
+        'src/mobile directory must be permanently deleted'
+      );
+      const pkgJson = fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8');
+      const ciYml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'build-release.yml'), 'utf8');
+      assert(!pkgJson.includes('src/mobile'), 'package.json must not bundle src/mobile');
+      assert(!ciYml.includes('src/mobile'), 'CI workflow must not check src/mobile/app.js');
 
-      const threadActiveTagMatch = /<div[^>]*id="thread-active-content"[^>]*>/i.exec(mobileHtml);
-      assert(threadActiveTagMatch, 'Expected #thread-active-content in src/mobile/index.html');
-      assert(
-        !/class="[^"]*\bhidden\b[^"]*"/i.test(threadActiveTagMatch[0]),
-        '#thread-active-content must not carry hardcoded .hidden class (it blanks mobile chat view)'
-      );
-      assert(
-        mobileCss.includes('#tab-chats.has-active-conv .thread-active-content'),
-        'styles.css must display .thread-active-content when .has-active-conv is active on mobile'
-      );
-      assert(
-        mobileJs.includes("threadActiveEl.classList.remove('hidden')"),
-        'app.js openConversation must ensure .hidden is cleared from #thread-active-content'
-      );
+      const webAuthSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'WebPortalAuth.jsx'), 'utf8');
+      const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
+      const i18nSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'i18n.js'), 'utf8');
+      assert(!webAuthSrc.includes('switchToMobileUi') && !webAuthSrc.includes('webSwitchToMobile'), 'WebPortalAuth must have NO switchToMobileUi button');
+      assert(!webBridgeSrc.includes('switchToMobileUi') && !webBridgeSrc.includes('ui=mobile'), 'webBridge.js must have NO switchToMobileUi helper');
+      assert(!i18nSrc.includes('webSwitchToMobile'), 'i18n.js must have NO webSwitchToMobile key');
+
+      const manifestRes = await httpRequest(mobilePortA, 'GET', '/manifest.json');
+      assert.strictEqual(manifestRes.status, 200);
+      assert.strictEqual(manifestRes.data.start_url, '/desktop/');
     });
 
     // -------------------------------------------------------------------------
@@ -1880,7 +1888,7 @@ async function runTests() {
       const distIndexPath = path.join(__dirname, '..', 'dist-renderer', 'index.html');
       const hasBuiltRenderer = fs.existsSync(distIndexPath);
 
-      // Smart Routing assertions
+      // Always-Desktop Routing assertions (for Desktop & Mobile User-Agents)
       if (hasBuiltRenderer) {
         const deskUaRes = await httpRequest(mobilePortA, 'GET', '/?mode=portal', {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
@@ -1891,8 +1899,14 @@ async function runTests() {
         const uiMobRes = await httpRequest(mobilePortA, 'GET', '/?mode=portal&ui=mobile', {
           headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
         });
-        assert.strictEqual(uiMobRes.status, 200);
-        assert(uiMobRes.raw.includes('portal-auth-view'));
+        assert.strictEqual(uiMobRes.status, 302);
+        assert.strictEqual(uiMobRes.headers.location, '/desktop/?mode=portal');
+
+        const mobUaRes = await httpRequest(mobilePortA, 'GET', '/?mode=portal', {
+          headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile' },
+        });
+        assert.strictEqual(mobUaRes.status, 302);
+        assert.strictEqual(mobUaRes.headers.location, '/desktop/?mode=portal');
 
         const deskNoSlash = await httpRequest(mobilePortA, 'GET', '/desktop?mode=portal');
         assert.strictEqual(deskNoSlash.status, 302);
@@ -1902,12 +1916,6 @@ async function runTests() {
         assert.strictEqual(deskStatic.status, 200);
         assert(deskStatic.raw.includes('TwinSync Pro'));
       }
-
-      const mobUaRes = await httpRequest(mobilePortA, 'GET', '/?mode=portal', {
-        headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile' },
-      });
-      assert.strictEqual(mobUaRes.status, 200);
-      assert(mobUaRes.raw.includes('portal-auth-view'));
 
       // Offline Installer Info & Download streaming with cleanup
       const fixtureInstallerSrc = path.join(tempWorkDir, 'TwinSync-Pro-Setup-Fixture.exe');
@@ -2117,18 +2125,11 @@ async function runTests() {
         'ChatWorkspace.jsx must filter quick-start peers strip to online peers only'
       );
 
-      const mobileJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
-      assert(
-        /renderQuickPeers[\s\S]*p\.status\s*===\s*['"]online['"]/.test(mobileJs),
-        'src/mobile/app.js renderQuickPeers must filter to online peers only'
-      );
-
       const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
       const webAuthSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'WebPortalAuth.jsx'), 'utf8');
       const i18nSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'i18n.js'), 'utf8');
 
       for (const [label, content] of [
-        ['src/mobile/app.js', mobileJs],
         ['src/renderer/webBridge.js', webBridgeSrc],
         ['src/renderer/components/WebPortalAuth.jsx', webAuthSrc],
       ]) {
@@ -2567,11 +2568,10 @@ async function runTests() {
         assert.strictEqual(forbiddenRes.data.code, 'FORBIDDEN');
       }
 
-      // 7. Static assertion: ZERO mute chat option in ChatWorkspace.jsx / database.js / mobileServer.js / src/mobile/app.js
+      // 7. Static assertion: ZERO mute chat option in ChatWorkspace.jsx / database.js / mobileServer.js / preload.js / webBridge.js
       const chatWorkspaceSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'ChatWorkspace.jsx'), 'utf8');
       const dbSrc = fs.readFileSync(path.join(__dirname, '..', 'database.js'), 'utf8');
       const mobileSrvSrc = fs.readFileSync(path.join(__dirname, '..', 'mobileServer.js'), 'utf8');
-      const mobileAppSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
       const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
       const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
 
@@ -2580,7 +2580,6 @@ async function runTests() {
       assert(!/\bmute\b/i.test(mobileSrvSrc), 'mobileServer.js must have NO mute route');
       assert(!/\bmute\b/i.test(preloadSrc), 'preload.js must have NO mute IPC');
       assert(!/\bmute\b/i.test(webBridgeSrc), 'webBridge.js must have NO mute method');
-      assert(!/muteChat|isMuted|is_muted|\/mute\b/i.test(mobileAppSrc), 'src/mobile/app.js must have NO mute chat option');
     });
 
     // -------------------------------------------------------------------------
@@ -2638,12 +2637,10 @@ async function runTests() {
       assert.strictEqual(sandboxA._resolveActorDisplayName(hostRaw.uuid), hostRaw.display_name);
       assert.strictEqual(sandboxA._resolveActorDisplayName(nonHostRaw.uuid), 'Roaming Test User');
 
-      // 5. Developer Credit assertions across all 5 files
+      // 5. Developer Credit assertions across all Desktop & Web files
       const i18nSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'i18n.js'), 'utf8');
       const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'SettingsView.jsx'), 'utf8');
       const webAuthSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'WebPortalAuth.jsx'), 'utf8');
-      const mobileHtmlSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'index.html'), 'utf8');
-      const mobileJsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
 
       assert(
         i18nSrc.includes('مستر أيمن أكرم') && i18nSrc.includes('Mr. Ayman Akram'),
@@ -2656,16 +2653,6 @@ async function runTests() {
       assert(
         webAuthSrc.includes('developedByValue') && webAuthSrc.includes('Mr. Ayman Akram'),
         'WebPortalAuth.jsx must render developer credit via developedByValue'
-      );
-      assert(
-        mobileHtmlSrc.includes('id="portal-dev-credit"'),
-        'src/mobile/index.html must contain #portal-dev-credit'
-      );
-      assert(
-        mobileJsSrc.includes('مستر أيمن أكرم') &&
-          mobileJsSrc.includes('Mr. Ayman Akram') &&
-          mobileJsSrc.includes('portal-dev-credit'),
-        'src/mobile/app.js must populate #portal-dev-credit with AR/EN developer credit'
       );
     });
 
@@ -2818,14 +2805,530 @@ async function runTests() {
       assert.strictEqual(delManyRes.status, 200);
       assert.strictEqual(delManyRes.data.deleted.length, 2);
 
-      // 4. Desktop & Mobile UI parity checks for multi-select, folder upload & progress bar
+      // 4. Desktop & Web Portal parity checks for multi-select, folder upload & progress bar
       const fmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'FileManager.jsx'), 'utf8');
-      const mobileHtml = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'index.html'), 'utf8');
-      const mobileJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'mobile', 'app.js'), 'utf8');
+      const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
       assert(fmSrc.includes('collectDroppedWebEntries') && fmSrc.includes('vaultUploadFolder'), 'FileManager.jsx must support folder upload & recursive drag drop');
       assert(fmSrc.includes('activeSelectionPaths') && fmSrc.includes('handleDeleteMany'), 'FileManager.jsx must support multi-select & batch deletion');
-      assert(mobileHtml.includes('id="vault-batch-bar"') && mobileHtml.includes('id="vault-upload-progress"'), 'Mobile HTML must include batch selection bar & upload progress bar');
-      assert(mobileJs.includes('/api/vault/upload-stream') && mobileJs.includes('/api/vault/delete-many'), 'Mobile app.js must use streaming upload & batch delete');
+      assert(webBridgeSrc.includes('/api/vault/upload-stream') && webBridgeSrc.includes('/api/vault/delete-many'), 'webBridge.js must use streaming upload & batch delete');
+    });
+
+    // -------------------------------------------------------------------------
+    // 27. Always-Desktop Mobile Routing, Preview Default Closed & UI Bug Fixes
+    // -------------------------------------------------------------------------
+    await runStep('27. Always-Desktop Mobile Routing, Preview Default Closed & UI Bug Fixes', async () => {
+      const mobileAgents = [
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+      ];
+      for (const ua of mobileAgents) {
+        const rootMob = await httpRequest(mobilePortA, 'GET', '/?ui=mobile&mode=linked&token=abc123', {
+          headers: { 'User-Agent': ua },
+        });
+        assert.strictEqual(rootMob.status, 302);
+        assert.strictEqual(rootMob.headers.location, '/desktop/?mode=linked&token=abc123');
+
+        const idxMob = await httpRequest(mobilePortA, 'GET', '/index.html?mode=portal&ui=mobile', {
+          headers: { 'User-Agent': ua },
+        });
+        assert.strictEqual(idxMob.status, 302);
+        assert.strictEqual(idxMob.headers.location, '/desktop/?mode=portal');
+      }
+
+      const deadAppJs = await httpRequest(mobilePortA, 'GET', '/app.js');
+      const deadStyles = await httpRequest(mobilePortA, 'GET', '/styles.css');
+      assert.strictEqual(deadAppJs.status, 404);
+      assert.strictEqual(deadStyles.status, 404);
+
+      const fmSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'FileManager.jsx'), 'utf8');
+      const appSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'App.jsx'), 'utf8');
+      const trashSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'components', 'TrashView.jsx'), 'utf8');
+      const webBridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'webBridge.js'), 'utf8');
+
+      assert(
+        /const\s*\[showPreviewPane,\s*setShowPreviewPane\]\s*=\s*useState\(false\)/.test(fmSrc),
+        'FileManager.jsx showPreviewPane must default to false (never auto-open)'
+      );
+      assert(
+        fmSrc.includes('handleTriggerItemPreview') && fmSrc.includes("t('ctxQuickPreview')"),
+        'FileManager.jsx must provide explicit quick-preview trigger button on items'
+      );
+      assert(
+        fmSrc.includes('uploadProgress.processedFiles') && fmSrc.includes('uploadProgress.currentName'),
+        'FileManager.jsx must read processedFiles and currentName on upload progress'
+      );
+      assert(
+        fmSrc.includes('a.is_dir ? a.subtreeSize : a.size') && fmSrc.includes('vaultPreviewRetry'),
+        'FileManager.jsx must sort folders by subtreeSize and offer preview retry on errors'
+      );
+      assert(
+        !/api\.onEvent\(\s*['"]vault:changed['"]/.test(appSrc),
+        'App.jsx must not call refreshBootstrap() on every vault:changed event'
+      );
+      assert(
+        trashSrc.includes('parsed?.chainNodes'),
+        'TrashView.jsx must detect protected trash items using chainNodes'
+      );
+      assert(
+        webBridgeSrc.includes('clearSession({ sessionExpired: true, resetUrl: true })'),
+        'webBridge.js xhrStreamUpload must pass options object to clearSession on 401'
+      );
+    });
+
+    // -------------------------------------------------------------------------
+    // 28. Bulletproof Vault Sync: New Device Hydration, On-Demand Pull, Live CRUD, Tombstones & Unlock Auth
+    // -------------------------------------------------------------------------
+    await runStep('28. Reliable Vault Sync: New Device Hydration, On-Demand Pull, Live CRUD, Clock-Skew Tombstones & Unlocked Auth', async () => {
+      const vaultC = createTempVault('peerC_sync');
+      const dbC = new TwinSyncDatabase(path.join(vaultC.metaDir, 'twinsync.db'));
+      const openedPathsC = [];
+      let meshC = null;
+      let sandboxC = null;
+      let mobileC = null;
+      let mobilePortC = 0;
+      const unlockedC = new Set();
+
+      try {
+        // 1. Seed 12 files on Peer A BEFORE Peer C exists (nested dirs, Arabic name, binary, protected folder)
+        const seedStage = path.join(tempWorkDir, 'SyncSeedStage');
+        fs.mkdirSync(path.join(seedStage, 'SyncSeed_Dir', 'SubA'), { recursive: true });
+        fs.mkdirSync(path.join(seedStage, 'SyncSeed_Dir', 'SubB'), { recursive: true });
+        fs.mkdirSync(path.join(seedStage, 'تقارير'), { recursive: true });
+        fs.mkdirSync(path.join(seedStage, 'ClockSkewDir'), { recursive: true });
+
+        const expectedFiles = [];
+        for (let i = 1; i <= 7; i++) {
+          const p = path.join(seedStage, 'SyncSeed_Dir', 'SubA', `file_${i}.txt`);
+          fs.writeFileSync(p, `SEED_FILE_CONTENT_${i}_${'x'.repeat(100)}`, 'utf8');
+          expectedFiles.push({ rel: `SyncSeed_Dir/SubA/file_${i}.txt`, src: p });
+        }
+        const binPath = path.join(seedStage, 'SyncSeed_Dir', 'SubB', 'payload.bin');
+        fs.writeFileSync(binPath, crypto.randomBytes(128 * 1024 + 333));
+        expectedFiles.push({ rel: 'SyncSeed_Dir/SubB/payload.bin', src: binPath });
+
+        const bin2Path = path.join(seedStage, 'SyncSeed_Dir', 'SubB', 'extra.txt');
+        fs.writeFileSync(bin2Path, 'EXTRA_SEED_B', 'utf8');
+        expectedFiles.push({ rel: 'SyncSeed_Dir/SubB/extra.txt', src: bin2Path });
+
+        const arSeedPath = path.join(seedStage, 'تقارير', 'تقرير_مالي.txt');
+        fs.writeFileSync(arSeedPath, 'بيانات التقرير المالي ٢٠٢٦ - متزامن بنجاح', 'utf8');
+        expectedFiles.push({ rel: 'تقارير/تقرير_مالي.txt', src: arSeedPath });
+
+        const skewSeedPath = path.join(seedStage, 'ClockSkewDir', 'skew_child.txt');
+        fs.writeFileSync(skewSeedPath, 'WILL_BE_DELETED_WITH_CLOCK_SKEW', 'utf8');
+        expectedFiles.push({ rel: 'ClockSkewDir/skew_child.txt', src: skewSeedPath });
+
+        await sandboxA.importOsPathsToVault(
+          [
+            path.join(seedStage, 'SyncSeed_Dir'),
+            path.join(seedStage, 'تقارير'),
+            path.join(seedStage, 'ClockSkewDir'),
+          ],
+          '',
+          'overwrite',
+          idA.uuid,
+          unlockedA
+        );
+
+        meshA.createFolder('', 'SecretSyncFolder', idA.uuid, unlockedA);
+        meshA.updateFolderPermissions(
+          'SecretSyncFolder',
+          { permMode: 'private', password: 'sync-secret-42' },
+          idA.uuid
+        );
+        const secretSeed = path.join(seedStage, 'hidden_seed.txt');
+        fs.writeFileSync(secretSeed, 'PROTECTED_FOLDER_SEED_FILE', 'utf8');
+        await sandboxA.importOsPathsToVault([secretSeed], 'SecretSyncFolder', 'overwrite', idA.uuid, unlockedA);
+        expectedFiles.push({ rel: 'SecretSyncFolder/hidden_seed.txt', src: secretSeed });
+        assert.strictEqual(expectedFiles.length, 12);
+
+        // Spin up brand-new device C connected ONLY via manual TCP/WS to A
+        const idC = dbC.completeOnboarding({
+          displayName: 'NewDeviceC',
+          securityQuestion: 'Q?',
+          securityAnswer: 'A',
+        });
+        meshC = new MeshNetwork({
+          db: dbC,
+          vaultPaths: vaultC,
+          udpPort: 0,
+          wsPort: 0,
+          broadcastAddresses: [],
+          enableTailscaleDiscovery: false,
+          discoveryIntervalMs: 500,
+        });
+        await meshC.start();
+        sandboxC = new SandboxManager({
+          db: dbC,
+          meshNetwork: meshC,
+          vaultPaths: vaultC,
+          openPathFn: async (p) => {
+            openedPathsC.push(p);
+            return '';
+          },
+        });
+        mobileC = new MobileServer({ db: dbC, meshNetwork: meshC, sandboxManager: sandboxC, vaultPaths: vaultC, port: 0 });
+        mobilePortC = await mobileC.start();
+
+        await meshC.connectManualPeer(`127.0.0.1:${meshA.wsPort}`);
+
+        await waitFor(
+          () =>
+            expectedFiles.every(({ rel, src }) => {
+              const diskC = path.join(vaultC.filesDir, ...rel.split('/'));
+              return fs.existsSync(diskC) && sha256File(diskC) === sha256File(src);
+            }),
+          { timeoutMs: 12000, desc: 'Brand-new Peer C hydrates all 12 files including binary, Arabic & protected folder' }
+        );
+
+        // 2. Simulate metadata-present / disk-missing and verify On-Demand Hydration works everywhere
+        const unlinkOnC = (rel) => {
+          const p = path.join(vaultC.filesDir, ...rel.split('/'));
+          if (fs.existsSync(p)) fs.unlinkSync(p);
+          assert.strictEqual(fs.existsSync(p), false);
+        };
+
+        unlinkOnC('SyncSeed_Dir/SubA/file_1.txt');
+        const openOnDemand = await sandboxC.openVaultFile('SyncSeed_Dir/SubA/file_1.txt', {
+          actorUuid: idC.uuid,
+          unlockedSet: unlockedC,
+        });
+        assert.strictEqual(openOnDemand.ok, true, 'openVaultFile must hydrate missing file on demand');
+        await sandboxC.closeSession(openOnDemand.sessionId);
+
+        unlinkOnC('تقارير/تقرير_مالي.txt');
+        const prevOnDemand = await sandboxC.getFilePreviewData('تقارير/تقرير_مالي.txt', idC.uuid, unlockedC);
+        assert.strictEqual(prevOnDemand.ok, true, 'getFilePreviewData must hydrate missing Arabic file on demand');
+        assert(prevOnDemand.text.includes('متزامن بنجاح'));
+
+        unlinkOnC('SyncSeed_Dir/SubB/payload.bin');
+        const exportOut = path.join(tempWorkDir, 'on_demand_export.bin');
+        const saveCopyRes = await sandboxC.saveCopyToDisk('SyncSeed_Dir/SubB/payload.bin', exportOut, idC.uuid, unlockedC);
+        assert.strictEqual(saveCopyRes.ok, true, 'saveCopyToDisk must hydrate missing binary file on demand');
+        assert.strictEqual(sha256File(exportOut), sha256File(binPath));
+
+        unlinkOnC('SyncSeed_Dir/SubA/file_2.txt');
+        const dlRes = await httpRequest(
+          mobilePortC,
+          'GET',
+          '/api/vault/download?path=' + encodeURIComponent('SyncSeed_Dir/SubA/file_2.txt'),
+          { token: mobileC.sessionToken }
+        );
+        assert.strictEqual(dlRes.status, 200, 'HTTP download must hydrate missing file on demand');
+        assert.strictEqual(dlRes.rawBuf.toString('utf8'), fs.readFileSync(expectedFiles[1].src, 'utf8'));
+
+        // 3. Instant Live Create -> Edit -> Rename -> Move -> Delete A -> C
+        const liveSrc = path.join(tempWorkDir, 'live_instant.txt');
+        fs.writeFileSync(liveSrc, 'LIVE_V1', 'utf8');
+        await sandboxA.importOsPathsToVault([liveSrc], '', 'overwrite', idA.uuid, unlockedA);
+        await waitFor(
+          () => {
+            const p = path.join(vaultC.filesDir, 'live_instant.txt');
+            return fs.existsSync(p) && fs.readFileSync(p, 'utf8') === 'LIVE_V1';
+          },
+          { desc: 'Peer C receives live uploaded file immediately' }
+        );
+
+        fs.writeFileSync(liveSrc, 'LIVE_V2_EDITED_INSTANTLY', 'utf8');
+        await sandboxA.importOsPathsToVault([liveSrc], '', 'overwrite', idA.uuid, unlockedA);
+        await waitFor(
+          () => {
+            const p = path.join(vaultC.filesDir, 'live_instant.txt');
+            return fs.existsSync(p) && fs.readFileSync(p, 'utf8') === 'LIVE_V2_EDITED_INSTANTLY';
+          },
+          { desc: 'Peer C receives live edited file immediately' }
+        );
+
+        meshA.renameNode('live_instant.txt', 'live_renamed.txt', idA.uuid, unlockedA);
+        await waitFor(
+          () =>
+            !fs.existsSync(path.join(vaultC.filesDir, 'live_instant.txt')) &&
+            !dbC.getVaultNode('live_instant.txt') &&
+            fs.existsSync(path.join(vaultC.filesDir, 'live_renamed.txt')) &&
+            Boolean(dbC.getVaultNode('live_renamed.txt')),
+          { desc: 'Peer C reflects live rename immediately' }
+        );
+
+        meshA.moveOrCopyNode('move', ['live_renamed.txt'], 'SyncSeed_Dir', 'overwrite', idA.uuid, unlockedA);
+        await waitFor(
+          () =>
+            !fs.existsSync(path.join(vaultC.filesDir, 'live_renamed.txt')) &&
+            !dbC.getVaultNode('live_renamed.txt') &&
+            fs.existsSync(path.join(vaultC.filesDir, 'SyncSeed_Dir', 'live_renamed.txt')) &&
+            Boolean(dbC.getVaultNode('SyncSeed_Dir/live_renamed.txt')),
+          { desc: 'Peer C reflects live move immediately' }
+        );
+
+        meshA.deleteToTrash('SyncSeed_Dir/live_renamed.txt', idA.uuid, unlockedA);
+        await waitFor(
+          () =>
+            !fs.existsSync(path.join(vaultC.filesDir, 'SyncSeed_Dir', 'live_renamed.txt')) &&
+            !dbC.getVaultNode('SyncSeed_Dir/live_renamed.txt'),
+          { desc: 'Peer C reflects live delete immediately' }
+        );
+
+        // 4. Clock-Skew Immune Offline Folder Delete (Lamport vault_tombstones)
+        await meshC.stop();
+        // Skew C's child node updated_at 120 seconds into the FUTURE compared to A!
+        dbC.db.prepare('UPDATE vault_nodes SET updated_at = ? WHERE rel_path = ?').run(
+          Date.now() + 120000,
+          'ClockSkewDir/skew_child.txt'
+        );
+        meshA.deleteToTrash('ClockSkewDir', idA.uuid, unlockedA);
+
+        await meshC.start();
+        await meshC.connectManualPeer(`127.0.0.1:${meshA.wsPort}`);
+        await waitFor(
+          () =>
+            !dbC.getVaultNode('ClockSkewDir') &&
+            !dbC.getVaultNode('ClockSkewDir/skew_child.txt') &&
+            !fs.existsSync(path.join(vaultC.filesDir, 'ClockSkewDir')),
+          { timeoutMs: 10000, desc: 'Offline folder deletion with clock skew reconciles cleanly via vault_tombstones' }
+        );
+        await sleep(250);
+        assert.strictEqual(dbA.getVaultNode('ClockSkewDir/skew_child.txt'), null, 'Deleted child must NOT resurrect on A');
+
+        // 5. Unlocked password-protected folder propagation (C -> A via unlockProofs)
+        const unlockCRes = meshC.verifyAndUnlockFolder('SecretSyncFolder', 'sync-secret-42', unlockedC);
+        assert.strictEqual(unlockCRes.ok, true);
+        const secretUpload = path.join(tempWorkDir, 'from_unlocked_c.txt');
+        fs.writeFileSync(secretUpload, 'UNLOCKED_SECRET_UPLOAD_C_TO_A', 'utf8');
+        const impUnlocked = await sandboxC.importOsPathsToVault(
+          [secretUpload],
+          'SecretSyncFolder',
+          'overwrite',
+          idC.uuid,
+          unlockedC
+        );
+        assert.strictEqual(impUnlocked.ok, true);
+        await waitFor(
+          () => {
+            const pA = path.join(vaultA.filesDir, 'SecretSyncFolder', 'from_unlocked_c.txt');
+            return fs.existsSync(pA) && fs.readFileSync(pA, 'utf8') === 'UNLOCKED_SECRET_UPLOAD_C_TO_A';
+          },
+          { desc: 'Peer A accepts upload inside password-unlocked folder via unlockProofs' }
+        );
+      } finally {
+        try { if (sandboxC) await sandboxC.cleanupAll(); } catch (_) {}
+        try { if (mobileC) await mobileC.stop(); } catch (_) {}
+        try { if (meshC) await meshC.stop(); } catch (_) {}
+        try { dbC.close(); } catch (_) {}
+        try { fs.rmSync(vaultC.vaultRoot, { recursive: true, force: true }); } catch (_) {}
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // 29. Arabic ZIP Filenames: Creation (Bit 11 + 0x7075), CP1256/CP720 Extract & Normalization
+    // -------------------------------------------------------------------------
+    await runStep('29. Arabic ZIP Filenames (UTF-8 + 0x7075 Creation, CP1256/CP720 Extract & Legacy Normalization)', async () => {
+      const { execFileSync } = require('child_process');
+
+      // 1. Create folder tree with nested Arabic folders & files and zip with zipDirectoryFast + mobileServer download
+      const arSrcRoot = path.join(tempWorkDir, 'ArZipSrc');
+      const arSub1 = path.join(arSrcRoot, 'مجلد عربي');
+      const arSub2 = path.join(arSrcRoot, 'تقارير مالية 2026');
+      fs.mkdirSync(arSub1, { recursive: true });
+      fs.mkdirSync(arSub2, { recursive: true });
+      fs.writeFileSync(path.join(arSub1, 'ملف اختبار.txt'), 'محتوى عربي سليم ١', 'utf8');
+      fs.writeFileSync(path.join(arSub2, 'ملخص حسابات.txt'), 'محتوى عربي سليم ٢', 'utf8');
+
+      const outZip = path.join(tempWorkDir, 'ar_created.zip');
+      await zipDirectoryFast(arSrcRoot, outZip);
+
+      // Verify raw AdmZip headers contain Bit 11 (0x0800), version >= 20, and valid 0x7075 extra field
+      const inspectZip = new AdmZip(fs.readFileSync(outZip));
+      const createdEntries = inspectZip.getEntries();
+      assert(createdEntries.length >= 4);
+      for (const ent of createdEntries) {
+        const hasNonAscii = ent.rawEntryName.some((b) => b >= 0x80);
+        if (hasNonAscii) {
+          assert((ent.header.flags & 0x0800) !== 0, 'Non-ASCII ZIP entry must set Bit 11 (UTF-8 flag)');
+          assert(ent.header.version >= 20, 'UTF-8 ZIP entry must set version needed >= 20');
+          assert(ent.extra.includes(Buffer.from([0x75, 0x70])), 'Non-ASCII ZIP entry must carry Info-ZIP 0x7075 Unicode Path extra field');
+        }
+        assert.strictEqual(decodeZipEntryName(ent), String(ent.entryName).normalize('NFC'));
+      }
+
+      const arExtracted = path.join(tempWorkDir, 'ar_extracted');
+      extractZipSafe(outZip, arExtracted);
+      assert.strictEqual(fs.readFileSync(path.join(arExtracted, 'مجلد عربي', 'ملف اختبار.txt'), 'utf8'), 'محتوى عربي سليم ١');
+      assert.strictEqual(fs.readFileSync(path.join(arExtracted, 'تقارير مالية 2026', 'ملخص حسابات.txt'), 'utf8'), 'محتوى عربي سليم ٢');
+
+      // Also test Vault Arabic folder download via MobileServer endpoint
+      await sandboxA.importOsPathsToVault([arSrcRoot], '', 'overwrite', idA.uuid, unlockedA);
+      const vaultZipDl = await httpRequest(
+        mobilePortA,
+        'GET',
+        '/api/vault/download?path=' + encodeURIComponent('ArZipSrc'),
+        { token: mobileA.sessionToken }
+      );
+      assert.strictEqual(vaultZipDl.status, 200);
+      const vaultZipPath = path.join(tempWorkDir, 'vault_dl_ar.zip');
+      fs.writeFileSync(vaultZipPath, vaultZipDl.rawBuf);
+      const vaultDlExt = path.join(tempWorkDir, 'vault_dl_extracted');
+      extractZipSafe(vaultZipPath, vaultDlExt);
+      assert.strictEqual(fs.readFileSync(path.join(vaultDlExt, 'مجلد عربي', 'ملف اختبار.txt'), 'utf8'), 'محتوى عربي سليم ١');
+
+      // 2. Construct synthetic unflagged Legacy ZIPs (Bit 11 = 0, no 0x7075) in Windows-1256 AND CP720
+      const buildLegacyRawZip = (items, encodeFn) => {
+        const localParts = [];
+        const cdParts = [];
+        let off = 0;
+        const crcTable = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+          let c = i;
+          for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+          crcTable[i] = c >>> 0;
+        }
+        const crc32 = (b) => {
+          let c = 0xffffffff;
+          for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+          return (c ^ 0xffffffff) >>> 0;
+        };
+        for (const it of items) {
+          const nameBuf = encodeFn(it.name);
+          const dataBuf = Buffer.from(it.content, 'utf8');
+          const c = crc32(dataBuf);
+          const lfh = Buffer.alloc(30);
+          lfh.writeUInt32LE(0x04034b50, 0);
+          lfh.writeUInt16LE(10, 4);
+          lfh.writeUInt16LE(0, 6); // Bit 11 = 0!
+          lfh.writeUInt16LE(0, 8); // Store
+          lfh.writeUInt32LE(0, 10);
+          lfh.writeUInt32LE(c, 14);
+          lfh.writeUInt32LE(dataBuf.length, 18);
+          lfh.writeUInt32LE(dataBuf.length, 22);
+          lfh.writeUInt16LE(nameBuf.length, 26);
+          lfh.writeUInt16LE(0, 28);
+          localParts.push(lfh, nameBuf, dataBuf);
+
+          const cdh = Buffer.alloc(46);
+          cdh.writeUInt32LE(0x02014b50, 0);
+          cdh.writeUInt16LE(20, 4);
+          cdh.writeUInt16LE(10, 6);
+          cdh.writeUInt16LE(0, 8); // Bit 11 = 0!
+          cdh.writeUInt16LE(0, 10);
+          cdh.writeUInt32LE(0, 12);
+          cdh.writeUInt32LE(c, 16);
+          cdh.writeUInt32LE(dataBuf.length, 20);
+          cdh.writeUInt32LE(dataBuf.length, 24);
+          cdh.writeUInt16LE(nameBuf.length, 28);
+          cdh.writeUInt16LE(0, 30);
+          cdh.writeUInt16LE(0, 32);
+          cdh.writeUInt16LE(0, 34);
+          cdh.writeUInt16LE(0, 36);
+          cdh.writeUInt32LE(0, 38);
+          cdh.writeUInt32LE(off, 42);
+          cdParts.push(cdh, nameBuf);
+
+          off += 30 + nameBuf.length + dataBuf.length;
+        }
+        const cdBuf = Buffer.concat(cdParts);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0);
+        eocd.writeUInt16LE(0, 4);
+        eocd.writeUInt16LE(0, 6);
+        eocd.writeUInt16LE(items.length, 8);
+        eocd.writeUInt16LE(items.length, 10);
+        eocd.writeUInt32LE(cdBuf.length, 12);
+        eocd.writeUInt32LE(off, 16);
+        eocd.writeUInt16LE(0, 20);
+        return Buffer.concat([...localParts, cdBuf, eocd]);
+      };
+
+      const encodeFromMap = (str, map) => {
+        const bytes = [];
+        for (const ch of str) {
+          const code = ch.charCodeAt(0);
+          if (code < 0x80) bytes.push(code);
+          else if (map[code] !== undefined) bytes.push(map[code]);
+          else throw new Error(`Char U+${code.toString(16)} not in test table`);
+        }
+        return Buffer.from(bytes);
+      };
+
+      const cp1256Map = {
+        0x0621: 0xc1, 0x0622: 0xc2, 0x0623: 0xc3, 0x0624: 0xc4, 0x0625: 0xc5, 0x0626: 0xc6, 0x0627: 0xc7,
+        0x0628: 0xc8, 0x0629: 0xc9, 0x062a: 0xca, 0x062b: 0xcb, 0x062c: 0xcc, 0x062d: 0xcd, 0x062e: 0xce,
+        0x062f: 0xcf, 0x0630: 0xd0, 0x0631: 0xd1, 0x0632: 0xd2, 0x0633: 0xd3, 0x0634: 0xd4, 0x0635: 0xd5,
+        0x0636: 0xd6, 0x0637: 0xd8, 0x0638: 0xd9, 0x0639: 0xda, 0x063a: 0xdb, 0x0641: 0xdd, 0x0642: 0xde,
+        0x0643: 0xdf, 0x0644: 0xe1, 0x0645: 0xe3, 0x0646: 0xe4, 0x0647: 0xe5, 0x0648: 0xe6, 0x0649: 0xec,
+        0x064a: 0xed,
+      };
+      const cp720Map = {
+        0x0621: 0x98, 0x0622: 0x99, 0x0623: 0x9a, 0x0624: 0x9b, 0x0625: 0x9d, 0x0626: 0x9e, 0x0627: 0x9f,
+        0x0628: 0xa0, 0x0629: 0xa1, 0x062a: 0xa2, 0x062b: 0xa3, 0x062c: 0xa4, 0x062d: 0xa5, 0x062e: 0xa6,
+        0x062f: 0xa7, 0x0630: 0xa8, 0x0631: 0xa9, 0x0632: 0xaa, 0x0633: 0xab, 0x0634: 0xac, 0x0635: 0xad,
+        0x0636: 0xe0, 0x0637: 0xe1, 0x0638: 0xe2, 0x0639: 0xe3, 0x063a: 0xe4, 0x0641: 0xe5, 0x0642: 0xe7,
+        0x0643: 0xe8, 0x0644: 0xe9, 0x0645: 0xea, 0x0646: 0xeb, 0x0647: 0xec, 0x0648: 0xed, 0x0649: 0xee,
+        0x064a: 0xef,
+      };
+
+      const cp1256ZipPath = path.join(tempWorkDir, 'legacy_cp1256.zip');
+      fs.writeFileSync(
+        cp1256ZipPath,
+        buildLegacyRawZip(
+          [{ name: 'مجلد_عربي/ملف_بيانات_2026.txt', content: 'WINDOWS_1256_OK' }],
+          (s) => encodeFromMap(s, cp1256Map)
+        )
+      );
+      const cp720ZipPath = path.join(tempWorkDir, 'legacy_cp720.zip');
+      fs.writeFileSync(
+        cp720ZipPath,
+        buildLegacyRawZip(
+          [{ name: 'فواتير_العملاء/تقرير_شهري.txt', content: 'DOS_CP720_OK' }],
+          (s) => encodeFromMap(s, cp720Map)
+        )
+      );
+
+      // Extract directly with extractZipSafe
+      const ext1256 = path.join(tempWorkDir, 'ext_1256');
+      const ext720 = path.join(tempWorkDir, 'ext_720');
+      extractZipSafe(cp1256ZipPath, ext1256);
+      extractZipSafe(cp720ZipPath, ext720);
+      assert.strictEqual(fs.readFileSync(path.join(ext1256, 'مجلد_عربي', 'ملف_بيانات_2026.txt'), 'utf8'), 'WINDOWS_1256_OK');
+      assert.strictEqual(fs.readFileSync(path.join(ext720, 'فواتير_العملاء', 'تقرير_شهري.txt'), 'utf8'), 'DOS_CP720_OK');
+
+      // Normalize CP720 via prepareDirectChatAttachment (leaves original untouched!)
+      const origCp720Sha = sha256File(cp720ZipPath);
+      const prepBlob = await sandboxA.prepareDirectChatAttachment(cp720ZipPath);
+      assert.strictEqual(sha256File(cp720ZipPath), origCp720Sha, 'Original OS zip must stay untouched');
+      const blobDisk = path.join(vaultA.chatBlobsDir, prepBlob.blobId, prepBlob.fileName);
+      assert.strictEqual(sha256File(blobDisk), prepBlob.sha256);
+
+      // Normalize CP1256 in place via normalizeLegacyZipUtf8IfNeeded
+      const normRes = normalizeLegacyZipUtf8IfNeeded(cp1256ZipPath);
+      assert.strictEqual(normRes.normalized, true);
+      assert.strictEqual(normalizeLegacyZipUtf8IfNeeded(cp1256ZipPath).normalized, false, 'Second pass must be no-op');
+
+      // Verify third-party standard Python zipfile decodes our generated & normalized archives identically
+      try {
+        const pyNames = execFileSync(
+          'python3',
+          [
+            '-c',
+            'import zipfile,sys,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps([(i.filename, i.flag_bits & 0x800 != 0) for i in z.infolist()]))',
+            cp1256ZipPath,
+          ],
+          { encoding: 'utf8' }
+        );
+        const parsedPy = JSON.parse(pyNames.trim());
+        assert.deepStrictEqual(parsedPy, [['مجلد_عربي/ملف_بيانات_2026.txt', true]]);
+
+        const pyBlob = execFileSync(
+          'python3',
+          [
+            '-c',
+            'import zipfile,sys,json; z=zipfile.ZipFile(sys.argv[1]); print(json.dumps([(i.filename, i.flag_bits & 0x800 != 0) for i in z.infolist()]))',
+            blobDisk,
+          ],
+          { encoding: 'utf8' }
+        );
+        const parsedBlobPy = JSON.parse(pyBlob.trim());
+        assert.deepStrictEqual(parsedBlobPy, [['فواتير_العملاء/تقرير_شهري.txt', true]]);
+      } catch (pyErr) {
+        if (pyErr.code !== 'ENOENT') throw pyErr;
+      }
     });
 
     console.log(`\nALL ${passed} INTEGRATION TEST SUITES PASSED (100%)!`);

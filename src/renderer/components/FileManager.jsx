@@ -329,7 +329,7 @@ export default function FileManager({
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchResults, setSearchResults] = useState(null);
 
-  const [showPreviewPane, setShowPreviewPane] = useState(!compact);
+  const [showPreviewPane, setShowPreviewPane] = useState(false);
   const [previewData, setPreviewData] = useState(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
 
@@ -372,6 +372,11 @@ export default function FileManager({
   currentPathRef.current = currentPath;
   const selectedRelRef = useRef(selectedRelPath);
   selectedRelRef.current = selectedRelPath;
+  const debouncedSearchRef = useRef(debouncedSearch);
+  debouncedSearchRef.current = debouncedSearch;
+  const showPreviewPaneRef = useRef(showPreviewPane);
+  showPreviewPaneRef.current = showPreviewPane;
+  const vaultRefreshTimerRef = useRef(null);
 
   const isRtl = lang === 'ar';
   const BreadcrumbArrow = isRtl ? ChevronLeft : ChevronRight;
@@ -397,11 +402,12 @@ export default function FileManager({
     async (targetPath, opts = {}) => {
       const api = getApi();
       if (!api?.vaultList) return null;
-      setLoading(true);
+      const silent = Boolean(opts.silent);
+      if (!silent) setLoading(true);
       try {
         const res = await api.vaultList(targetPath || '');
         if (res?.locked && res?.blockingAncestor) {
-          setLoading(false);
+          if (!silent) setLoading(false);
           setUnlockModal({
             blockingPath: res.blockingAncestor.relPath,
             blockingName: res.blockingAncestor.name,
@@ -420,13 +426,15 @@ export default function FileManager({
         setCurrentPath(targetPath || '');
         setParentAcl(res?.parentAcl || null);
         setItems(Array.isArray(res) ? res : res?.items || []);
-        setSearchResults(null);
+        if (!opts.preserveSearch) {
+          setSearchResults(null);
+        }
         return res;
       } catch (err) {
-        onToast?.(err?.message || t('error'), 'error');
+        if (!silent) onToast?.(err?.message || t('error'), 'error');
         return null;
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [onToast, t]
@@ -490,31 +498,48 @@ export default function FileManager({
     }
   }, [showPreviewPane, selectedRelPath, loadPreview]);
 
-  // Real-time event subscriptions
+  // Real-time event subscriptions (debounced + search-aware)
   useEffect(() => {
     const api = getApi();
     if (!api?.onEvent) return undefined;
     const unsubs = [];
 
-    unsubs.push(
-      api.onEvent('vault:changed', () => {
-        loadDirectory(currentPathRef.current);
-        if (selectedRelRef.current && showPreviewPane) {
+    const scheduleVaultRefresh = (updatedRelPath = null) => {
+      if (vaultRefreshTimerRef.current) {
+        clearTimeout(vaultRefreshTimerRef.current);
+      }
+      vaultRefreshTimerRef.current = setTimeout(async () => {
+        vaultRefreshTimerRef.current = null;
+        const activeQuery = debouncedSearchRef.current;
+        if (activeQuery && api?.vaultSearch) {
+          try {
+            const res = await api.vaultSearch(activeQuery);
+            const list = Array.isArray(res) ? res : res?.items || [];
+            setSearchResults(list);
+          } catch (_) {}
+          loadDirectory(currentPathRef.current, { silent: true, preserveSearch: true });
+        } else {
+          loadDirectory(currentPathRef.current, { silent: true });
+        }
+        if (
+          selectedRelRef.current &&
+          showPreviewPaneRef.current &&
+          (!updatedRelPath || updatedRelPath === selectedRelRef.current)
+        ) {
           loadPreview(selectedRelRef.current);
         }
+      }, 120);
+    };
+
+    unsubs.push(
+      api.onEvent('vault:changed', (payload) => {
+        scheduleVaultRefresh(payload?.relPath || null);
       })
     );
 
     unsubs.push(
       api.onEvent('vault:remote-updated', (payload) => {
-        loadDirectory(currentPathRef.current);
-        if (
-          payload?.relPath &&
-          payload.relPath === selectedRelRef.current &&
-          showPreviewPane
-        ) {
-          loadPreview(selectedRelRef.current);
-        }
+        scheduleVaultRefresh(payload?.relPath || null);
       })
     );
 
@@ -551,6 +576,10 @@ export default function FileManager({
     );
 
     return () => {
+      if (vaultRefreshTimerRef.current) {
+        clearTimeout(vaultRefreshTimerRef.current);
+        vaultRefreshTimerRef.current = null;
+      }
       if (uploadClearTimerRef.current) {
         clearTimeout(uploadClearTimerRef.current);
       }
@@ -558,7 +587,7 @@ export default function FileManager({
         if (typeof unsub === 'function') unsub();
       }
     };
-  }, [loadDirectory, loadPreview, showPreviewPane]);
+  }, [loadDirectory, loadPreview]);
 
   // Handle Deep-Link Target navigation from Chat
   useEffect(() => {
@@ -661,7 +690,9 @@ export default function FileManager({
 
       let cmp = 0;
       if (sortBy === 'size') {
-        cmp = (Number(a.size) || 0) - (Number(b.size) || 0);
+        const sizeA = Number(a.is_dir ? a.subtreeSize : a.size) || 0;
+        const sizeB = Number(b.is_dir ? b.subtreeSize : b.size) || 0;
+        cmp = sizeA - sizeB;
       } else if (sortBy === 'date') {
         cmp = (Number(a.updated_at) || 0) - (Number(b.updated_at) || 0);
       } else {
@@ -700,6 +731,17 @@ export default function FileManager({
     });
     selectionAnchorRef.current = relPath;
   }, []);
+
+  const handleTriggerItemPreview = useCallback(
+    (node, e) => {
+      if (e) e.stopPropagation();
+      if (!node?.rel_path) return;
+      setSingleSelection(node.rel_path);
+      setShowPreviewPane(true);
+      loadPreview(node.rel_path);
+    },
+    [setSingleSelection, loadPreview]
+  );
 
   // Clear stale selection when directory changes
   useEffect(() => {
@@ -2021,12 +2063,19 @@ export default function FileManager({
             <span className="font-semibold text-indigo-800 dark:text-indigo-200 truncate">
               {uploadProgress.phase === 'done'
                 ? t('vaultUploadComplete', {
-                    count: uploadProgress.totalFiles || uploadProgress.completedFiles || 1
+                    count:
+                      uploadProgress.totalFiles ||
+                      uploadProgress.processedFiles ||
+                      uploadProgress.completedFiles ||
+                      1
                   })
                 : t('vaultUploadingProgress', {
-                    current: Math.max(1, uploadProgress.completedFiles || 1),
+                    current: Math.max(
+                      1,
+                      uploadProgress.processedFiles ?? uploadProgress.completedFiles ?? 1
+                    ),
                     total: Math.max(1, uploadProgress.totalFiles || 1),
-                    name: uploadProgress.currentFile || ''
+                    name: uploadProgress.currentName || uploadProgress.currentFile || ''
                   })}
             </span>
             <span className="font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
@@ -2257,38 +2306,52 @@ export default function FileManager({
                       <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
                     </button>
 
-                    {/* Mobile Quick Menu Trigger */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        openContextMenuAt(
-                          { clientX: rect.left, clientY: rect.bottom + 4 },
-                          node,
-                          { fromTouch: true }
-                        );
-                      }}
-                      onTouchStart={(e) => e.stopPropagation()}
-                      aria-label={t('open')}
-                      className="md:hidden absolute top-2 end-2 z-10 w-8 h-8 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
-                    </button>
+                    {/* Top-End Action Cluster: Protection Lock + Quick Preview Eye + Mobile Menu */}
+                    <div className="absolute top-2 end-2 z-10 flex items-center gap-1">
+                      {isProtected && (
+                        <div
+                          title={t('vaultLockedBadge')}
+                          className="w-6 h-6 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center"
+                        >
+                          <Lock className="w-3 h-3" strokeWidth={1.5} />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => handleTriggerItemPreview(node, e)}
+                        onTouchStart={(e) => e.stopPropagation()}
+                        title={t('ctxQuickPreview')}
+                        aria-label={t('ctxQuickPreview')}
+                        className={`w-7 h-7 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-300 bg-white/90 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700 shadow-xs hover:text-indigo-600 hover:border-indigo-300 dark:hover:text-indigo-400 transition ${
+                          isSelected
+                            ? 'opacity-100'
+                            : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'
+                        }`}
+                      >
+                        <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openContextMenuAt(
+                            { clientX: rect.left, clientY: rect.bottom + 4 },
+                            node,
+                            { fromTouch: true }
+                          );
+                        }}
+                        onTouchStart={(e) => e.stopPropagation()}
+                        aria-label={t('open')}
+                        className="md:hidden w-7 h-7 rounded-full flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
+                      </button>
+                    </div>
                     {/* Live Presence Badge (Top-Start) */}
                     {presEntries.length > 0 && (
                       <div className="absolute top-2.5 start-9">
                         <PresenceBadge entries={presEntries} t={t} />
-                      </div>
-                    )}
-
-                    {/* Protection Lock Indicator (Top-End) */}
-                    {isProtected && (
-                      <div
-                        title={t('vaultLockedBadge')}
-                        className="absolute top-2.5 end-2.5 w-5 h-5 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center"
-                      >
-                        <Lock className="w-3 h-3" strokeWidth={1.5} />
                       </div>
                     )}
 
@@ -2344,7 +2407,7 @@ export default function FileManager({
                     <th className="py-2.5 px-3 text-start font-semibold hidden md:table-cell">
                       {t('owner')}
                     </th>
-                    <th className="py-2.5 px-1.5 w-10 md:hidden" />
+                    <th className="py-2.5 px-2 w-20 md:w-12" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
@@ -2435,7 +2498,7 @@ export default function FileManager({
                         }}
                         onContextMenu={(e) => openContextMenuAt(e, node)}
                         {...makeTouchHandlers(node)}
-                        className={`ts-touch-item cursor-pointer transition ${
+                        className={`group ts-touch-item cursor-pointer transition ${
                           isFolderDropTarget
                             ? 'bg-indigo-100 dark:bg-indigo-500/25'
                             : isSelected
@@ -2515,24 +2578,40 @@ export default function FileManager({
                               ? identity?.display_name || t('me')
                               : t('unknown'))}
                         </td>
-                        <td className="py-1.5 px-1 md:hidden text-end">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              openContextMenuAt(
-                                { clientX: rect.left, clientY: rect.bottom + 4 },
-                                node,
-                                { fromTouch: true }
-                              );
-                            }}
-                            onTouchStart={(e) => e.stopPropagation()}
-                            aria-label={t('open')}
-                            className="w-9 h-9 rounded-full inline-flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
-                          </button>
+                        <td className="py-1.5 px-1.5 text-end whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-0.5">
+                            <button
+                              type="button"
+                              onClick={(e) => handleTriggerItemPreview(node, e)}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              title={t('ctxQuickPreview')}
+                              aria-label={t('ctxQuickPreview')}
+                              className={`w-8 h-8 rounded-full inline-flex items-center justify-center text-slate-500 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition ${
+                                isSelected
+                                  ? 'opacity-100'
+                                  : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'
+                              }`}
+                            >
+                              <Eye className="w-4 h-4" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                openContextMenuAt(
+                                  { clientX: rect.left, clientY: rect.bottom + 4 },
+                                  node,
+                                  { fromTouch: true }
+                                );
+                              }}
+                              onTouchStart={(e) => e.stopPropagation()}
+                              aria-label={t('open')}
+                              className="md:hidden w-8 h-8 rounded-full inline-flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <MoreVertical className="w-4 h-4" strokeWidth={1.75} />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2614,6 +2693,21 @@ export default function FileManager({
                     className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold"
                   >
                     {t('unlockButton')}
+                  </button>
+                </div>
+              ) : previewData?.ok === false ? (
+                <div className="rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-950/25 p-4 text-center space-y-3">
+                  <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" strokeWidth={1.5} />
+                  <p className="text-xs text-rose-900 dark:text-rose-200 leading-relaxed">
+                    {previewData.error || t('vaultPreviewError')}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => loadPreview(selectedNode.rel_path)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>{t('vaultPreviewRetry')}</span>
                   </button>
                 </div>
               ) : (

@@ -564,6 +564,15 @@ class TwinSyncDatabase {
         PRIMARY KEY (conversation_id, user_uuid)
       );
       CREATE INDEX IF NOT EXISTS idx_conv_user_state_user ON conversation_user_state(user_uuid, is_deleted, is_archived);
+
+      CREATE TABLE IF NOT EXISTS vault_tombstones (
+        rel_path TEXT PRIMARY KEY,
+        lamport_ts INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER NOT NULL DEFAULT 0,
+        actor_uuid TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT 'delete'
+      );
+      CREATE INDEX IF NOT EXISTS idx_vault_tombstones_lamport ON vault_tombstones(lamport_ts);
     `);
   }
 
@@ -725,6 +734,15 @@ class TwinSyncDatabase {
         PRIMARY KEY (conversation_id, user_uuid)
       );
       CREATE INDEX IF NOT EXISTS idx_conv_user_state_user ON conversation_user_state(user_uuid, is_deleted, is_archived);
+
+      CREATE TABLE IF NOT EXISTS vault_tombstones (
+        rel_path TEXT PRIMARY KEY,
+        lamport_ts INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER NOT NULL DEFAULT 0,
+        actor_uuid TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT 'delete'
+      );
+      CREATE INDEX IF NOT EXISTS idx_vault_tombstones_lamport ON vault_tombstones(lamport_ts);
     `);
   }
 
@@ -732,7 +750,8 @@ class TwinSyncDatabase {
     const saved = Number(this.getSetting('lamport_clock', 0)) || 0;
     const m = this.db.prepare('SELECT COALESCE(MAX(lamport_ts), 0) AS mx FROM messages').get();
     const v = this.db.prepare('SELECT COALESCE(MAX(lamport_ts), 0) AS mx FROM vault_nodes').get();
-    return Math.max(saved, Number(m?.mx || 0), Number(v?.mx || 0));
+    const t = this.db.prepare('SELECT COALESCE(MAX(lamport_ts), 0) AS mx FROM vault_tombstones').get();
+    return Math.max(saved, Number(m?.mx || 0), Number(v?.mx || 0), Number(t?.mx || 0));
   }
 
   // =========================================================================
@@ -2336,6 +2355,99 @@ class TwinSyncDatabase {
       this.db.prepare('DELETE FROM trash_items WHERE expires_at <= ?').run(nowMs);
     }
     return expired;
+  }
+
+  // =========================================================================
+  // Vault Tombstones (Lamport-based deletion/move tracking)
+  // =========================================================================
+
+  upsertVaultTombstone(entry) {
+    if (!entry) return null;
+    const norm = normalizeRelPath(entry.rel_path ?? entry.relPath);
+    if (!norm) return null;
+    const lamport = Number(entry.lamport_ts ?? entry.lamportTs ?? 0) || this.nextLamportTs();
+    const deletedAt = Number(entry.deleted_at ?? entry.deletedAt ?? Date.now()) || Date.now();
+    const actorUuid = String(entry.actor_uuid ?? entry.actorUuid ?? '');
+    const reason = String(entry.reason || 'delete');
+
+    const existing = this.db.prepare('SELECT * FROM vault_tombstones WHERE rel_path = ?').get(norm);
+    if (
+      existing &&
+      (Number(existing.lamport_ts || 0) > lamport ||
+        (Number(existing.lamport_ts || 0) === lamport && Number(existing.deleted_at || 0) > deletedAt))
+    ) {
+      return existing;
+    }
+
+    this.db.prepare(`
+      INSERT INTO vault_tombstones (rel_path, lamport_ts, deleted_at, actor_uuid, reason)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(rel_path) DO UPDATE SET
+        lamport_ts = excluded.lamport_ts,
+        deleted_at = excluded.deleted_at,
+        actor_uuid = excluded.actor_uuid,
+        reason = excluded.reason
+    `).run(norm, lamport, deletedAt, actorUuid, reason);
+
+    return this.db.prepare('SELECT * FROM vault_tombstones WHERE rel_path = ?').get(norm) || null;
+  }
+
+  deleteVaultTombstone(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return false;
+    const info = this.db.prepare('DELETE FROM vault_tombstones WHERE rel_path = ?').run(norm);
+    return info.changes > 0;
+  }
+
+  deleteVaultTombstonesForSubtree(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return 0;
+    const escaped = norm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const ancestors = getAncestorPaths(norm, false);
+    let total = 0;
+    const tx = this.db.transaction(() => {
+      const info = this.db.prepare(
+        "DELETE FROM vault_tombstones WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'"
+      ).run(norm, `${escaped}/%`);
+      total += info.changes || 0;
+      if (ancestors.length > 0) {
+        const delAnc = this.db.prepare('DELETE FROM vault_tombstones WHERE rel_path = ?');
+        for (const anc of ancestors) {
+          const r = delAnc.run(anc);
+          total += r.changes || 0;
+        }
+      }
+    });
+    tx();
+    return total;
+  }
+
+  getVaultTombstone(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return null;
+    return this.db.prepare('SELECT * FROM vault_tombstones WHERE rel_path = ?').get(norm) || null;
+  }
+
+  getCoveringVaultTombstone(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return null;
+    const ancestors = getAncestorPaths(norm, true);
+    if (ancestors.length === 0) return null;
+    const placeholders = ancestors.map(() => '?').join(', ');
+    return (
+      this.db
+        .prepare(`SELECT * FROM vault_tombstones WHERE rel_path IN (${placeholders}) ORDER BY lamport_ts DESC, deleted_at DESC LIMIT 1`)
+        .get(...ancestors) || null
+    );
+  }
+
+  getAllVaultTombstones() {
+    const cntRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM vault_tombstones').get();
+    if (cntRow && cntRow.cnt > 5000) {
+      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
+      this.db.prepare('DELETE FROM vault_tombstones WHERE deleted_at < ?').run(cutoff);
+    }
+    return this.db.prepare('SELECT * FROM vault_tombstones ORDER BY lamport_ts DESC').all();
   }
 
   // =========================================================================

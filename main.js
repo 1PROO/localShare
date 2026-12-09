@@ -1458,6 +1458,10 @@ if (process.versions && process.versions.electron) {
         sendToRenderer('vault:remote-updated', payload);
       });
 
+      meshNetwork.on('error', (err) => {
+        console.error('[MeshNetwork error]', err?.message || err);
+      });
+
       sandboxManager.on('vault:upload-progress', (payload) => {
         sendToRenderer('vault:upload-progress', payload);
       });

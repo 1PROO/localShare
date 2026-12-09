@@ -54,7 +54,7 @@ function isProtectedTrashItem(item) {
   try {
     const parsed = typeof rawAcl === 'string' ? JSON.parse(rawAcl) : rawAcl;
     if (parsed?.isProtected) return true;
-    const chain = Array.isArray(parsed) ? parsed : parsed?.chain;
+    const chain = Array.isArray(parsed) ? parsed : (parsed?.chain || parsed?.chainNodes);
     if (Array.isArray(chain)) {
       return chain.some(
         (n) => n?.perm_mode === 'private' || n?.perm_mode === 'custom' || Boolean(n?.password_hash)

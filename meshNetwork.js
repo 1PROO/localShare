@@ -324,7 +324,7 @@ function moveDiskPathSafe(srcPath, destPath) {
 
 function sha256FileSync(filePath) {
   const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(filePath, 'r');
+  const fd = fs.openSync(toWinLongPath(filePath), 'r');
   try {
     const buf = Buffer.allocUnsafe(64 * 1024);
     let bytesRead = 0;
@@ -621,6 +621,12 @@ class MeshNetwork extends EventEmitter {
     this.presenceMap = new Map(); // relPath -> Map<peerUuid, entry>
     this.activeTransfers = new Map(); // key -> Promise
     this.pendingTransfers = new Map(); // transferId -> transferState
+    this._vaultPullQueue = new Map(); // relPath -> pullJob
+    this._inFlightVaultPulls = new Map(); // relPath -> Promise
+    this._vaultPullRetryTimer = null;
+    this._vaultReconcileTimer = null;
+    this._wsKeepaliveTimer = null;
+    this.MAX_CONCURRENT_VAULT_PULLS = 3;
     this._beaconCooldown = new Map(); // peerUuid -> ts
     this._directProbeCooldown = new Map(); // host:wsPort -> ts
     this._inFlightDirectProbes = new Set(); // host:wsPort
@@ -750,6 +756,89 @@ class MeshNetwork extends EventEmitter {
     return claimedActor;
   }
 
+  _buildUnlockProofs(targetPaths, msgType, actorUuid, target, lamportTs, unlockedSet) {
+    if (!unlockedSet || typeof unlockedSet.size !== 'number' || unlockedSet.size === 0) {
+      return null;
+    }
+    const candidates = new Set();
+    for (const p of targetPaths || []) {
+      if (!p) continue;
+      try {
+        for (const anc of getAncestorPaths(p, true)) {
+          candidates.add(anc);
+        }
+      } catch (_) {}
+    }
+    const proofs = {};
+    for (const anc of candidates) {
+      if (!unlockedSet.has(anc)) continue;
+      const ancNode = this.db.getVaultNode(anc);
+      if (ancNode && ancNode.password_hash) {
+        proofs[anc] = crypto
+          .createHmac('sha256', String(ancNode.password_hash))
+          .update(`${msgType}:${actorUuid}:${target}:${lamportTs || 0}:${anc}`)
+          .digest('hex');
+      }
+    }
+    return Object.keys(proofs).length > 0 ? proofs : null;
+  }
+
+  _attachVaultAuth(msg, { actorUuid, target, lamportTs, unlockedSet = null, targetPaths = null } = {}) {
+    if (!msg || typeof msg !== 'object') return msg;
+    const effectiveActor = actorUuid || this.myUuid;
+    if (lamportTs !== undefined && lamportTs !== null && msg.lamportTs === undefined) {
+      msg.lamportTs = lamportTs;
+    }
+    if (effectiveActor && effectiveActor !== this.myUuid) {
+      msg.actorUuid = effectiveActor;
+      const proof = this._signActorProof(effectiveActor, msg.type, target, lamportTs);
+      if (proof) msg.actorProof = proof;
+    }
+    const unlockProofs = this._buildUnlockProofs(
+      targetPaths || [target],
+      msg.type,
+      effectiveActor,
+      target,
+      lamportTs,
+      unlockedSet
+    );
+    if (unlockProofs) {
+      msg.unlockProofs = unlockProofs;
+    }
+    return msg;
+  }
+
+  _resolveEffectiveActorAndUnlocked(senderUuid, msg, target, lamportTs) {
+    const effectiveActor = this._resolveEffectiveActor(senderUuid, msg, target, lamportTs);
+    let unlockedSet = null;
+    if (msg && msg.unlockProofs && typeof msg.unlockProofs === 'object') {
+      for (const [ancPath, proofHex] of Object.entries(msg.unlockProofs)) {
+        if (!ancPath || !proofHex) continue;
+        let normAnc;
+        try {
+          normAnc = normalizeRelPath(ancPath);
+        } catch (_) {
+          continue;
+        }
+        const ancNode = this.db.getVaultNode(normAnc);
+        if (!ancNode || !ancNode.password_hash) continue;
+        const expected = crypto
+          .createHmac('sha256', String(ancNode.password_hash))
+          .update(`${msg.type}:${effectiveActor}:${target}:${lamportTs || 0}:${normAnc}`)
+          .digest('hex');
+        try {
+          const a = Buffer.from(expected, 'hex');
+          const b = Buffer.from(String(proofHex), 'hex');
+          if (a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b)) {
+            if (!unlockedSet) unlockedSet = new Set();
+            unlockedSet.add(normAnc);
+          }
+        } catch (_) {}
+      }
+    }
+    return { effectiveActor, unlockedSet };
+  }
+
   broadcastPeerSync(peerOrUuid) {
     const peer = typeof peerOrUuid === 'string' ? this.db.getPeer(peerOrUuid) : peerOrUuid;
     if (!peer || !peer.uuid) return;
@@ -846,6 +935,33 @@ class MeshNetwork extends EventEmitter {
 
     this._probeManualPeers({ force: true });
 
+    // Periodic missing-vault-file reconciler (catches failed/dropped background pulls)
+    this._vaultReconcileTimer = setInterval(() => {
+      if (!this._stopped && !this.db?.closed) {
+        this._reconcileMissingVaultFiles();
+      }
+    }, 15000);
+    if (this._vaultReconcileTimer.unref) this._vaultReconcileTimer.unref();
+
+    // Gentle WebSocket ping/pong keepalive for half-open LAN/Wi-Fi sockets
+    this._wsKeepaliveTimer = setInterval(() => {
+      if (this._stopped) return;
+      for (const [uuid, ws] of this.peerSockets.entries()) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) continue;
+        ws._missedPongs = (ws._missedPongs || 0) + 1;
+        if (ws._missedPongs >= 3) {
+          try {
+            ws.terminate();
+          } catch (_) {}
+          continue;
+        }
+        try {
+          ws.ping();
+        } catch (_) {}
+      }
+    }, 15000);
+    if (this._wsKeepaliveTimer.unref) this._wsKeepaliveTimer.unref();
+
     if (this.enableTailscaleDiscovery) {
       this.refreshTailscalePeers({ forceProbe: true }).catch(() => {});
       this.tailscaleTimer = setInterval(() => {
@@ -870,6 +986,29 @@ class MeshNetwork extends EventEmitter {
       this.tailscaleTimer = null;
     }
 
+    if (this._vaultPullRetryTimer) {
+      clearTimeout(this._vaultPullRetryTimer);
+      this._vaultPullRetryTimer = null;
+    }
+
+    if (this._vaultReconcileTimer) {
+      clearInterval(this._vaultReconcileTimer);
+      this._vaultReconcileTimer = null;
+    }
+
+    if (this._wsKeepaliveTimer) {
+      clearInterval(this._wsKeepaliveTimer);
+      this._wsKeepaliveTimer = null;
+    }
+
+    for (const job of this._vaultPullQueue.values()) {
+      for (const w of job.waiters || []) {
+        try { w.reject(makeCodedError('STOPPED', 'MeshNetwork stopped')); } catch (_) {}
+      }
+    }
+    this._vaultPullQueue.clear();
+    this._inFlightVaultPulls.clear();
+
     this._inFlightDirectProbes.clear();
     this._directProbeCooldown.clear();
 
@@ -879,9 +1018,11 @@ class MeshNetwork extends EventEmitter {
     this.reconnectTimers.clear();
 
     for (const state of this.pendingTransfers.values()) {
+      if (state.stallTimer) clearTimeout(state.stallTimer);
       try {
         if (state.fd !== undefined && state.fd !== null) fs.closeSync(state.fd);
-        if (state.stagingPath && fs.existsSync(state.stagingPath)) fs.unlinkSync(state.stagingPath);
+        const lp = state.stagingPath ? toWinLongPath(state.stagingPath) : null;
+        if (lp && fs.existsSync(lp)) fs.unlinkSync(lp);
       } catch (_) {}
       state.reject(makeCodedError('STOPPED', 'MeshNetwork stopped'));
     }
@@ -997,7 +1138,13 @@ class MeshNetwork extends EventEmitter {
   }
 
   _attachWsHandlers(ws) {
+    ws._missedPongs = 0;
+    ws.on('pong', () => {
+      ws._missedPongs = 0;
+    });
+
     ws.on('message', (data) => {
+      ws._missedPongs = 0;
       if (this._stopped || this.db?.closed) return;
       let msg;
       try {
@@ -1145,9 +1292,11 @@ class MeshNetwork extends EventEmitter {
       for (const [tid, st] of this.pendingTransfers.entries()) {
         if (st.peerUuid === ws._peerUuid) {
           this.pendingTransfers.delete(tid);
+          if (st.stallTimer) clearTimeout(st.stallTimer);
           try {
             if (st.fd !== undefined && st.fd !== null) fs.closeSync(st.fd);
-            if (st.stagingPath && fs.existsSync(st.stagingPath)) fs.unlinkSync(st.stagingPath);
+            const lp = st.stagingPath ? toWinLongPath(st.stagingPath) : null;
+            if (lp && fs.existsSync(lp)) fs.unlinkSync(lp);
           } catch (_) {}
           st.reject(makeCodedError('PEER_DISCONNECTED', 'Peer disconnected during transfer'));
         }
@@ -1643,6 +1792,9 @@ class MeshNetwork extends EventEmitter {
 
     const vaultManifest = this.db.getAllVaultNodes();
     const trashManifest = this.db.getTrashItems();
+    const vaultTombstones = typeof this.db.getAllVaultTombstones === 'function'
+      ? this.db.getAllVaultTombstones()
+      : [];
     const myPresence = [];
     for (const [relPath, peerMap] of this.presenceMap.entries()) {
       const mine = peerMap.get(this.myUuid);
@@ -1662,6 +1814,7 @@ class MeshNetwork extends EventEmitter {
       conversations: convs,
       vaultManifest,
       trashManifest,
+      vaultTombstones,
       filePresence: myPresence,
       peers: allPeers,
       hostedPeers,
@@ -1756,7 +1909,7 @@ class MeshNetwork extends EventEmitter {
         this._handleRemoteFilePresence(senderUuid, msg);
         break;
       case 'CHUNK_REQ':
-        this._handleChunkRequest(ws, msg);
+        this._handleChunkRequest(ws, msg).catch(() => {});
         break;
       case 'CHUNK_DATA':
         this._handleChunkData(msg);
@@ -1900,22 +2053,80 @@ class MeshNetwork extends EventEmitter {
     }
     this.emit('presence:changed', this.getAllFilePresence());
 
+    // Merge remote Vault tombstones (Lamport-ordered, immune to clock skew & deleted-folder children)
+    let vaultChangedBySync = false;
+    if (Array.isArray(msg.vaultTombstones) && typeof this.db.upsertVaultTombstone === 'function') {
+      for (const tb of msg.vaultTombstones) {
+        if (!tb || !tb.rel_path) continue;
+        let normTb;
+        try {
+          normTb = normalizeRelPath(tb.rel_path);
+        } catch (_) {
+          continue;
+        }
+        if (!normTb) continue;
+        this.db.nextLamportTs(tb.lamport_ts);
+        this.db.upsertVaultTombstone(tb);
+
+        const escTb = normTb.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+        const affectedLocal = this.db.db
+          .prepare("SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'")
+          .all(normTb, `${escTb}/%`);
+        for (const loc of affectedLocal) {
+          const tbLamport = Number(tb.lamport_ts || 0);
+          const locLamport = Number(loc.lamport_ts || 0);
+          if (locLamport <= tbLamport) {
+            const tbActor = tb.actor_uuid || remoteUuid;
+            const canRemove =
+              loc.owner_uuid !== this.myUuid ||
+              tbActor === loc.owner_uuid ||
+              computeEffectiveAcl(this.db, loc.rel_path, tbActor, null).canDelete;
+            if (canRemove) {
+              this._deleteLocalVaultDiskAndDb(loc.rel_path);
+              vaultChangedBySync = true;
+            }
+          }
+        }
+      }
+    }
+
     // Merge trash manifest & clean stale vault nodes deleted while offline
     let trashChanged = false;
     const activeTrashByPath = new Map();
     if (Array.isArray(msg.trashManifest)) {
       for (const t of msg.trashManifest) {
         if (!t || !t.id) continue;
-        activeTrashByPath.set(t.original_rel_path, t);
+        const origRel = normalizeRelPath(t.original_rel_path);
+        if (origRel) activeTrashByPath.set(origRel, t);
         const existingTrash = this.db.getTrashItem(t.id);
         if (!existingTrash) {
           this.db.insertTrashItem(t);
           trashChanged = true;
         }
-        // If we still hold an older node at original_rel_path deleted by remote trash, remove local stale node
-        const localNode = this.db.getVaultNode(t.original_rel_path);
-        if (localNode && (localNode.updated_at || 0) <= (t.deleted_at || 0)) {
-          this._deleteLocalVaultDiskAndDb(t.original_rel_path);
+        // Clean local subtree deleted by remote trash (check both exact path and children)
+        if (origRel) {
+          const escOrig = origRel.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+          const affectedLocal = this.db.db
+            .prepare("SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'")
+            .all(origRel, `${escOrig}/%`);
+          for (const loc of affectedLocal) {
+            const existingTb = typeof this.db.getCoveringVaultTombstone === 'function'
+              ? this.db.getCoveringVaultTombstone(loc.rel_path)
+              : null;
+            const tbAllows = existingTb && existingTb.lamport_ts >= (loc.lamport_ts || 0);
+            const timeAllows = (loc.updated_at || 0) <= (t.deleted_at || 0);
+            if (tbAllows || timeAllows) {
+              const delActor = t.deleted_by_uuid || t.owner_uuid || remoteUuid;
+              const canRemove =
+                loc.owner_uuid !== this.myUuid ||
+                delActor === loc.owner_uuid ||
+                computeEffectiveAcl(this.db, loc.rel_path, delActor, null).canDelete;
+              if (canRemove) {
+                this._deleteLocalVaultDiskAndDb(loc.rel_path);
+                vaultChangedBySync = true;
+              }
+            }
+          }
         }
       }
     }
@@ -1927,26 +2138,38 @@ class MeshNetwork extends EventEmitter {
         if (localTrash.owner_uuid === remoteUuid && !remoteTrashIds.has(localTrash.id)) {
           this.db.deleteTrashItem(localTrash.id);
           try {
-            fs.rmSync(safeResolvePath(this.vaultPaths.trashDir, localTrash.id), {
-              recursive: true,
-              force: true,
-            });
+            removeDiskPathSafe(safeResolvePath(this.vaultPaths.trashDir, localTrash.id));
           } catch (_) {}
           trashChanged = true;
         }
       }
     }
 
-    // Merge vault manifest (dirs first, then files)
+    // Merge vault manifest (dirs first by depth, then files smallest-first so small docs sync immediately)
     if (Array.isArray(msg.vaultManifest)) {
       const sorted = [...msg.vaultManifest].sort((a, b) => {
         if (Boolean(a.is_dir) !== Boolean(b.is_dir)) return a.is_dir ? -1 : 1;
-        return String(a.rel_path).localeCompare(String(b.rel_path));
+        if (a.is_dir && b.is_dir) {
+          const depthA = String(a.rel_path || '').split('/').length;
+          const depthB = String(b.rel_path || '').split('/').length;
+          if (depthA !== depthB) return depthA - depthB;
+          return String(a.rel_path).localeCompare(String(b.rel_path));
+        }
+        return (Number(a.size || 0) - Number(b.size || 0)) || String(a.rel_path).localeCompare(String(b.rel_path));
       });
       for (const rNode of sorted) {
-        this._syncManifestNode(remoteUuid, rNode, activeTrashByPath);
+        if (this._syncManifestNode(remoteUuid, rNode, activeTrashByPath)) {
+          vaultChangedBySync = true;
+        }
       }
     }
+
+    // Reset backoff on any queued pulls now that a peer just connected, and reconcile missing local disk files
+    for (const job of this._vaultPullQueue.values()) {
+      job.nextRetryAt = 0;
+    }
+    this._reconcileMissingVaultFiles(remoteUuid);
+    this._pumpVaultPullQueue();
 
     // Flush queued outbound messages
     const queued = this.offlineQueues.get(remoteUuid);
@@ -1971,28 +2194,54 @@ class MeshNetwork extends EventEmitter {
     this.emit('peers:changed', this.db.getPeers());
     if (convChanged) this.emit('conversations:changed');
     if (trashChanged) this.emit('trash:changed');
+    if (vaultChangedBySync) this.emit('vault:changed');
   }
 
   _syncManifestNode(remoteUuid, rNode, activeTrashByPath) {
-    if (!rNode || !rNode.rel_path) return;
+    if (!rNode || !rNode.rel_path) return false;
     let relPath;
     try {
       relPath = normalizeRelPath(rNode.rel_path);
     } catch (_) {
-      return;
+      return false;
     }
-    if (!relPath) return;
+    if (!relPath) return false;
 
-    // Skip if local trash has a newer deletion of this exact path
-    const trashed = activeTrashByPath?.get(relPath);
-    if (trashed && (trashed.deleted_at || 0) >= (rNode.updated_at || 0)) {
-      return;
+    const rLamport = Number(rNode.lamport_ts || 0);
+    if (rLamport > 0) {
+      this.db.nextLamportTs(rLamport);
+    }
+
+    // Check Lamport tombstones (covers exact path and deleted ancestor folders)
+    const coveringTomb = typeof this.db.getCoveringVaultTombstone === 'function'
+      ? this.db.getCoveringVaultTombstone(relPath)
+      : null;
+    if (coveringTomb) {
+      if (coveringTomb.lamport_ts >= rLamport) {
+        return false;
+      }
+      if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+        this.db.deleteVaultTombstonesForSubtree(relPath);
+      }
+    }
+
+    // Check active trash for exact path OR any ancestor folder
+    if (activeTrashByPath && activeTrashByPath.size > 0) {
+      for (const anc of getAncestorPaths(relPath, true)) {
+        const trashed = activeTrashByPath.get(anc);
+        if (trashed && (trashed.deleted_at || 0) >= (rNode.updated_at || 0)) {
+          return false;
+        }
+      }
     }
 
     const local = this.db.getVaultNode(relPath);
     if (local) {
-      // ACL update acceptance
-      if ((rNode.acl_version || 1) > (local.acl_version || 1) && remoteUuid === local.owner_uuid) {
+      let changed = false;
+      const aclUpdateAllowed =
+        remoteUuid === local.owner_uuid ||
+        (local.owner_uuid !== this.myUuid && rNode.owner_uuid === local.owner_uuid);
+      if ((rNode.acl_version || 1) > (local.acl_version || 1) && aclUpdateAllowed) {
         this.db.upsertVaultNode({
           ...local,
           perm_mode: rNode.perm_mode,
@@ -2002,50 +2251,95 @@ class MeshNetwork extends EventEmitter {
           allowed_viewers: rNode.allowed_viewers,
           acl_version: rNode.acl_version,
         });
-        this.emit('vault:changed', { relPath });
+        changed = true;
       }
 
       if (!rNode.is_dir && rNode.sha256) {
         const localFile = safeResolvePath(this.vaultPaths.filesDir, relPath);
-        const diskExists = fs.existsSync(localFile);
+        const localFileLp = toWinLongPath(localFile);
+        const diskExists = fs.existsSync(localFileLp);
+        let diskSizeMatches = false;
+        if (diskExists) {
+          try {
+            const st = fs.statSync(localFileLp);
+            diskSizeMatches = st.isFile() && st.size === Number(rNode.size ?? st.size);
+          } catch (_) {
+            diskSizeMatches = false;
+          }
+        }
         const rIsNewer =
           !diskExists ||
-          (rNode.lamport_ts || 0) > (local.lamport_ts || 0) ||
-          ((rNode.lamport_ts || 0) === (local.lamport_ts || 0) &&
+          rLamport > (local.lamport_ts || 0) ||
+          (rLamport === (local.lamport_ts || 0) &&
             (rNode.updated_at || 0) > (local.updated_at || 0));
 
         if (rIsNewer && local.sha256 !== rNode.sha256) {
-          // Enforce ACL against remote sender (no unlockedSet)
           const acl = computeEffectiveAcl(this.db, relPath, remoteUuid, null);
-          if (!acl.canWrite) return;
-          this._pullRemoteFileNode(remoteUuid, rNode);
-        } else if (!diskExists) {
-          this._pullRemoteFileNode(remoteUuid, rNode);
+          const relayOwnerMatch =
+            local.owner_uuid !== this.myUuid &&
+            rNode.owner_uuid === local.owner_uuid;
+          if (!acl.canWrite && !relayOwnerMatch) {
+            if (!diskExists || !diskSizeMatches) {
+              this._pullRemoteFileNode(remoteUuid, local, 2);
+            }
+            return changed;
+          }
+          this.db.upsertVaultNode({
+            ...rNode,
+            rel_path: relPath,
+            owner_uuid: local.owner_uuid || rNode.owner_uuid,
+            owner_name: local.owner_name || rNode.owner_name,
+            perm_mode: local.perm_mode,
+            password_hash: local.password_hash,
+            password_salt: local.password_salt,
+            allowed_editors: local.allowed_editors,
+            allowed_viewers: local.allowed_viewers,
+            acl_version: Math.max(local.acl_version || 1, rNode.acl_version || 1),
+          });
+          this._pullRemoteFileNode(remoteUuid, rNode, 2);
+          changed = true;
+        } else if (!diskExists || !diskSizeMatches) {
+          this._pullRemoteFileNode(remoteUuid, local, 2);
         }
       }
-      return;
+      return changed;
     }
 
-    // Node does not exist locally yet: verify parent write ACL if parent exists
+    // Node does not exist locally yet: verify parent ACL while allowing multi-hop / hosted-account replication
     const parentPath = getParentRelPath(relPath);
     if (parentPath) {
-      const parentAcl = computeEffectiveAcl(this.db, parentPath, remoteUuid, null);
-      if (!parentAcl.canWrite) {
-        return;
+      const parentAclBySender = computeEffectiveAcl(this.db, parentPath, remoteUuid, null);
+      let allowed = parentAclBySender.canWrite;
+      if (!allowed) {
+        const parentNode = this.db.getVaultNode(parentPath);
+        if (parentNode && parentNode.owner_uuid !== this.myUuid) {
+          const senderIsGatewayForOwner =
+            this.remoteHostedPeers.get(parentNode.owner_uuid)?.has(remoteUuid) ||
+            (rNode.owner_uuid && this.remoteHostedPeers.get(rNode.owner_uuid)?.has(remoteUuid));
+          const nodeOwnerCanWriteParent = Boolean(
+            rNode.owner_uuid &&
+              computeEffectiveAcl(this.db, parentPath, rNode.owner_uuid, null).canWrite
+          );
+          if (senderIsGatewayForOwner || nodeOwnerCanWriteParent || Boolean(parentNode.password_hash)) {
+            allowed = true;
+          }
+        }
+      }
+      if (!allowed) {
+        return false;
       }
     }
 
     if (rNode.is_dir) {
       const dirDisk = safeResolvePath(this.vaultPaths.filesDir, relPath);
-      this.suppressWatch(relPath, 1500);
-      fs.mkdirSync(dirDisk, { recursive: true });
-      this.db.upsertVaultNode(rNode);
-      this.emit('vault:changed', { relPath });
-    } else {
-      this.db.upsertVaultNode(rNode);
-      this._pullRemoteFileNode(remoteUuid, rNode);
-      this.emit('vault:changed', { relPath });
+      this.suppressWatch(relPath, 2000);
+      fs.mkdirSync(toWinLongPath(dirDisk), { recursive: true });
+      this.db.upsertVaultNode({ ...rNode, rel_path: relPath });
+      return true;
     }
+    this.db.upsertVaultNode({ ...rNode, rel_path: relPath });
+    this._pullRemoteFileNode(remoteUuid, rNode, 2);
+    return true;
   }
 
   _handleSyncDeltaReq(ws, senderUuid, msg) {
@@ -2474,25 +2768,34 @@ class MeshNetwork extends EventEmitter {
       return;
     }
 
-    const effectiveActor = this._resolveEffectiveActor(senderUuid, msg, relPath, node.lamport_ts);
+    const lamport = msg.lamportTs ?? node.lamport_ts;
+    const { effectiveActor, unlockedSet } = this._resolveEffectiveActorAndUnlocked(
+      senderUuid,
+      msg,
+      relPath,
+      lamport
+    );
 
     const parentPath = getParentRelPath(relPath);
     if (parentPath) {
-      const parentAcl = computeEffectiveAcl(this.db, parentPath, effectiveActor, null);
+      const parentAcl = computeEffectiveAcl(this.db, parentPath, effectiveActor, unlockedSet);
       if (!parentAcl.canWrite) return;
     }
 
     const existing = this.db.getVaultNode(relPath);
     if (existing) {
-      const acl = computeEffectiveAcl(this.db, relPath, effectiveActor, null);
+      const acl = computeEffectiveAcl(this.db, relPath, effectiveActor, unlockedSet);
       if (!acl.canWrite) return;
     }
 
-    this.db.nextLamportTs(node.lamport_ts);
+    this.db.nextLamportTs(lamport);
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(relPath);
+    }
     const dirDisk = safeResolvePath(this.vaultPaths.filesDir, relPath);
-    this.suppressWatch(relPath, 1500);
-    fs.mkdirSync(dirDisk, { recursive: true });
-    this.db.upsertVaultNode(node);
+    this.suppressWatch(relPath, 2500);
+    fs.mkdirSync(toWinLongPath(dirDisk), { recursive: true });
+    this.db.upsertVaultNode({ ...node, rel_path: relPath });
     this.emit('vault:changed', { relPath });
   }
 
@@ -2506,11 +2809,18 @@ class MeshNetwork extends EventEmitter {
       return;
     }
 
-    const effectiveActor = this._resolveEffectiveActor(senderUuid, msg, relPath, node.lamport_ts);
+    const lamport = msg.lamportTs ?? node.lamport_ts;
+    const { effectiveActor, unlockedSet } = this._resolveEffectiveActorAndUnlocked(
+      senderUuid,
+      msg,
+      relPath,
+      lamport
+    );
 
     const existing = this.db.getVaultNode(relPath);
+    let targetNode;
     if (existing) {
-      const acl = computeEffectiveAcl(this.db, relPath, effectiveActor, null);
+      const acl = computeEffectiveAcl(this.db, relPath, effectiveActor, unlockedSet);
       if (!acl.canWrite) {
         // Reject tampered or unauthorized remote file write
         this.db.addAuditLog({
@@ -2523,11 +2833,12 @@ class MeshNetwork extends EventEmitter {
         return;
       }
       // Preserve owner's ACL if sender is a non-owner editor
-      const mergedNode =
+      targetNode =
         effectiveActor === existing.owner_uuid
-          ? node
+          ? { ...node, rel_path: relPath }
           : {
               ...node,
+              rel_path: relPath,
               owner_uuid: existing.owner_uuid,
               owner_name: existing.owner_name,
               perm_mode: existing.perm_mode,
@@ -2537,13 +2848,10 @@ class MeshNetwork extends EventEmitter {
               allowed_viewers: existing.allowed_viewers,
               acl_version: existing.acl_version,
             };
-      this.db.nextLamportTs(mergedNode.lamport_ts);
-      this.db.upsertVaultNode(mergedNode);
-      this._pullRemoteFileNode(senderUuid, mergedNode);
     } else {
       const parentPath = getParentRelPath(relPath);
       if (parentPath) {
-        const parentAcl = computeEffectiveAcl(this.db, parentPath, effectiveActor, null);
+        const parentAcl = computeEffectiveAcl(this.db, parentPath, effectiveActor, unlockedSet);
         if (!parentAcl.canWrite) {
           this.db.addAuditLog({
             eventType: 'remote_write_rejected',
@@ -2555,9 +2863,30 @@ class MeshNetwork extends EventEmitter {
           return;
         }
       }
-      this.db.nextLamportTs(node.lamport_ts);
-      this.db.upsertVaultNode(node);
-      this._pullRemoteFileNode(senderUuid, node);
+      targetNode = { ...node, rel_path: relPath };
+    }
+
+    this.db.nextLamportTs(lamport);
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(relPath);
+    }
+    this.db.upsertVaultNode(targetNode);
+    this.emit('vault:changed', { relPath });
+
+    // Skip redundant transfer if local disk already holds exact bytes
+    const localDisk = safeResolvePath(this.vaultPaths.filesDir, relPath);
+    const localLp = toWinLongPath(localDisk);
+    let alreadyLocal = false;
+    if (fs.existsSync(localLp) && targetNode.sha256) {
+      try {
+        const st = fs.statSync(localLp);
+        if (st.isFile() && st.size === Number(targetNode.size ?? st.size)) {
+          alreadyLocal = sha256FileSync(localDisk) === targetNode.sha256;
+        }
+      } catch (_) {}
+    }
+    if (!alreadyLocal) {
+      this._pullRemoteFileNode(senderUuid, targetNode, 1);
     }
   }
 
@@ -2574,13 +2903,16 @@ class MeshNetwork extends EventEmitter {
     const existing = this.db.getVaultNode(relPath);
     if (!existing) return;
 
-    let authorized = senderUuid === existing.owner_uuid;
+    const lamport = msg.lamportTs ?? node.lamport_ts;
+    const effectiveActor = this._resolveEffectiveActor(senderUuid, msg, relPath, lamport);
+
+    let authorized = effectiveActor === existing.owner_uuid;
     if (!authorized && msg.recoveryProof) {
       authorized = this._verifyRecoveryProof(existing, msg.recoveryProof, node.acl_version);
     }
     if (!authorized) return;
 
-    this.db.nextLamportTs(node.lamport_ts);
+    this.db.nextLamportTs(lamport);
     this.db.upsertVaultNode({
       ...existing,
       perm_mode: node.perm_mode,
@@ -2633,22 +2965,109 @@ class MeshNetwork extends EventEmitter {
     } catch (_) {
       return;
     }
+    if (!oldNorm || !newNorm) return;
 
-    const aclOld = computeEffectiveAcl(this.db, oldNorm, senderUuid, null);
+    const lamport = Number(msg.lamportTs || 0) || this.db.nextLamportTs();
+    const { effectiveActor, unlockedSet } = this._resolveEffectiveActorAndUnlocked(
+      senderUuid,
+      msg,
+      `${oldNorm}->${newNorm}`,
+      msg.lamportTs || 0
+    );
+
+    const oldNode = this.db.getVaultNode(oldNorm);
+    if (oldNode) {
+      const aclOld = computeEffectiveAcl(this.db, oldNorm, effectiveActor, unlockedSet);
+      if (!aclOld.canWrite) return;
+    } else {
+      const parentOld = getParentRelPath(oldNorm);
+      if (parentOld) {
+        const aclOldParent = computeEffectiveAcl(this.db, parentOld, effectiveActor, unlockedSet);
+        if (!aclOldParent.canWrite) return;
+      }
+    }
+
     const parentNew = getParentRelPath(newNorm);
-    const aclNewParent = parentNew ? computeEffectiveAcl(this.db, parentNew, senderUuid, null) : { canWrite: true };
-    if (!aclOld.canWrite || !aclNewParent.canWrite) return;
+    const aclNewParent = parentNew
+      ? computeEffectiveAcl(this.db, parentNew, effectiveActor, unlockedSet)
+      : { canWrite: true };
+    if (!aclNewParent.canWrite) return;
+
+    const existingDest = newNorm !== oldNorm ? this.db.getVaultNode(newNorm) : null;
+    if (existingDest) {
+      const aclDest = computeEffectiveAcl(this.db, newNorm, effectiveActor, unlockedSet);
+      if (!aclDest.canWrite) return;
+    }
+
+    this.db.nextLamportTs(lamport);
+    this._cancelVaultPullsForSubtree(oldNorm);
+    if (newNorm !== oldNorm) {
+      this._cancelVaultPullsForSubtree(newNorm);
+    }
 
     const oldDisk = safeResolvePath(this.vaultPaths.filesDir, oldNorm);
     const newDisk = safeResolvePath(this.vaultPaths.filesDir, newNorm);
-    this.suppressWatch(oldNorm, 1500);
-    this.suppressWatch(newNorm, 1500);
-    if (fs.existsSync(oldDisk)) {
-      fs.mkdirSync(path.dirname(newDisk), { recursive: true });
-      fs.renameSync(oldDisk, newDisk);
+    this.suppressWatch(oldNorm, 3500);
+    this.suppressWatch(newNorm, 3500);
+
+    if (newNorm !== oldNorm && (existingDest || fs.existsSync(toWinLongPath(newDisk)))) {
+      try {
+        removeDiskPathSafe(newDisk);
+      } catch (_) {}
+      this.db.deleteVaultNodeSubtree(newNorm);
     }
-    this.db.renameVaultNodeSubtree(oldNorm, newNorm, senderUuid);
-    this.emit('vault:changed', { relPath: newNorm });
+
+    if (fs.existsSync(toWinLongPath(oldDisk))) {
+      moveDiskPathSafe(oldDisk, newDisk);
+    }
+
+    if (oldNode) {
+      this.db.renameVaultNodeSubtree(oldNorm, newNorm, effectiveActor);
+    } else if (Array.isArray(msg.updatedNodes)) {
+      const sorted = [...msg.updatedNodes].sort((a, b) => {
+        if (Boolean(a.is_dir) !== Boolean(b.is_dir)) return a.is_dir ? -1 : 1;
+        return String(a.rel_path || '').length - String(b.rel_path || '').length;
+      });
+      for (const n of sorted) {
+        if (!n || !n.rel_path) continue;
+        this.suppressWatch(n.rel_path, 3500);
+        if (n.is_dir) {
+          fs.mkdirSync(toWinLongPath(safeResolvePath(this.vaultPaths.filesDir, n.rel_path)), {
+            recursive: true,
+          });
+        }
+        this.db.upsertVaultNode(n);
+      }
+    }
+
+    if (typeof this.db.upsertVaultTombstone === 'function' && oldNorm !== newNorm) {
+      this.db.upsertVaultTombstone({
+        rel_path: oldNorm,
+        lamport_ts: lamport,
+        deleted_at: Date.now(),
+        actor_uuid: effectiveActor,
+        reason: msg.type === 'VAULT_NODE_MOVE' ? 'move' : 'rename',
+      });
+    }
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(newNorm);
+    }
+
+    // Ensure any renamed/moved file missing local bytes gets pulled promptly
+    const escNew = newNorm.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    const nowSubtree = this.db.db
+      .prepare("SELECT * FROM vault_nodes WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'")
+      .all(newNorm, `${escNew}/%`);
+    for (const row of nowSubtree) {
+      if (!row.is_dir) {
+        const diskPath = safeResolvePath(this.vaultPaths.filesDir, row.rel_path);
+        if (!fs.existsSync(toWinLongPath(diskPath))) {
+          this._pullRemoteFileNode(senderUuid, row, 1);
+        }
+      }
+    }
+
+    this.emit('vault:changed', { relPath: newNorm, oldRelPath: oldNorm });
   }
 
   _handleRemoteVaultMove(senderUuid, msg) {
@@ -2666,11 +3085,40 @@ class MeshNetwork extends EventEmitter {
       return;
     }
 
+    const lamport = Number(msg.lamportTs || 0) || this.db.nextLamportTs();
+    const { effectiveActor, unlockedSet } = this._resolveEffectiveActorAndUnlocked(
+      senderUuid,
+      msg,
+      relPath,
+      msg.lamportTs || 0
+    );
+
     const existing = this.db.getVaultNode(relPath);
     if (existing) {
-      const acl = computeEffectiveAcl(this.db, relPath, senderUuid, null);
-      if (!acl.canDelete && existing.owner_uuid !== senderUuid) return;
-      this._deleteLocalVaultDiskAndDb(relPath);
+      const acl = computeEffectiveAcl(this.db, relPath, effectiveActor, unlockedSet);
+      if (!acl.canDelete && existing.owner_uuid !== effectiveActor) return;
+    } else {
+      const parentPath = getParentRelPath(relPath);
+      if (parentPath) {
+        const parentNode = this.db.getVaultNode(parentPath);
+        if (parentNode && parentNode.owner_uuid === this.myUuid) {
+          const parentAcl = computeEffectiveAcl(this.db, parentPath, effectiveActor, unlockedSet);
+          if (!parentAcl.canDelete) return;
+        }
+      }
+    }
+
+    this.db.nextLamportTs(lamport);
+    this._deleteLocalVaultDiskAndDb(relPath);
+
+    if (typeof this.db.upsertVaultTombstone === 'function') {
+      this.db.upsertVaultTombstone({
+        rel_path: relPath,
+        lamport_ts: lamport,
+        deleted_at: item.deleted_at || Date.now(),
+        actor_uuid: effectiveActor,
+        reason: 'trash',
+      });
     }
 
     this.db.insertTrashItem(item);
@@ -2679,24 +3127,41 @@ class MeshNetwork extends EventEmitter {
   }
 
   _handleRemoteTrashRestore(senderUuid, msg) {
+    const lamport = Number(msg.lamportTs || 0) || this.db.nextLamportTs();
+    const effectiveActor = this._resolveEffectiveActor(
+      senderUuid,
+      msg,
+      msg.trashId,
+      msg.lamportTs || 0
+    );
     const item = this.db.getTrashItem(msg.trashId);
-    if (item && item.owner_uuid !== senderUuid) return;
+    if (item && item.owner_uuid !== effectiveActor) return;
     if (item) {
       this.db.deleteTrashItem(msg.trashId);
       try {
-        const trashSub = safeResolvePath(this.vaultPaths.trashDir, msg.trashId);
-        fs.rmSync(trashSub, { recursive: true, force: true });
+        removeDiskPathSafe(safeResolvePath(this.vaultPaths.trashDir, msg.trashId));
       } catch (_) {}
     }
+    this.db.nextLamportTs(lamport);
     if (Array.isArray(msg.restoredNodes)) {
-      for (const n of msg.restoredNodes) {
+      const sorted = [...msg.restoredNodes].sort((a, b) => {
+        if (Boolean(a.is_dir) !== Boolean(b.is_dir)) return a.is_dir ? -1 : 1;
+        return String(a.rel_path || '').length - String(b.rel_path || '').length;
+      });
+      for (const n of sorted) {
+        if (!n || !n.rel_path) continue;
+        if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+          this.db.deleteVaultTombstonesForSubtree(n.rel_path);
+        }
         if (n.is_dir) {
-          this.suppressWatch(n.rel_path, 1500);
-          fs.mkdirSync(safeResolvePath(this.vaultPaths.filesDir, n.rel_path), { recursive: true });
+          this.suppressWatch(n.rel_path, 2500);
+          fs.mkdirSync(toWinLongPath(safeResolvePath(this.vaultPaths.filesDir, n.rel_path)), {
+            recursive: true,
+          });
           this.db.upsertVaultNode(n);
         } else {
           this.db.upsertVaultNode(n);
-          this._pullRemoteFileNode(senderUuid, n);
+          this._pullRemoteFileNode(senderUuid, n, 1);
         }
       }
     }
@@ -2705,12 +3170,28 @@ class MeshNetwork extends EventEmitter {
   }
 
   _handleRemoteTrashPurge(senderUuid, msg) {
+    const lamport = Number(msg.lamportTs || 0) || this.db.nextLamportTs();
+    const effectiveActor = this._resolveEffectiveActor(
+      senderUuid,
+      msg,
+      msg.trashId,
+      msg.lamportTs || 0
+    );
     const item = this.db.getTrashItem(msg.trashId);
-    if (!item || item.owner_uuid !== senderUuid) return;
+    if (!item || item.owner_uuid !== effectiveActor) return;
+    this.db.nextLamportTs(lamport);
+    if (typeof this.db.upsertVaultTombstone === 'function' && item.original_rel_path) {
+      this.db.upsertVaultTombstone({
+        rel_path: item.original_rel_path,
+        lamport_ts: lamport,
+        deleted_at: Date.now(),
+        actor_uuid: effectiveActor,
+        reason: 'purge',
+      });
+    }
     this.db.deleteTrashItem(msg.trashId);
     try {
-      const trashSub = safeResolvePath(this.vaultPaths.trashDir, msg.trashId);
-      fs.rmSync(trashSub, { recursive: true, force: true });
+      removeDiskPathSafe(safeResolvePath(this.vaultPaths.trashDir, msg.trashId));
     } catch (_) {}
     this.emit('trash:changed');
   }
@@ -2766,29 +3247,382 @@ class MeshNetwork extends EventEmitter {
 
   _deleteLocalVaultDiskAndDb(relPath) {
     const norm = normalizeRelPath(relPath);
-    this.suppressWatch(norm, 1500);
+    this._cancelVaultPullsForSubtree(norm);
+    this.suppressWatch(norm, 3500);
     try {
       const diskPath = safeResolvePath(this.vaultPaths.filesDir, norm);
-      if (fs.existsSync(diskPath)) {
-        fs.rmSync(diskPath, { recursive: true, force: true });
-      }
+      removeDiskPathSafe(diskPath);
     } catch (_) {}
     this.db.deleteVaultNodeSubtree(norm);
   }
 
   // =========================================================================
-  // 64KB Chunked File Transfer (Vault Files & Chat Blobs)
+  // 64KB Chunked File Transfer (Priority Queue + Backpressure + On-Demand)
   // =========================================================================
 
-  _pullRemoteFileNode(peerUuid, node) {
-    if (!node || !node.rel_path || node.is_dir) return Promise.resolve();
-    return this._requestTransfer({
-      peerUuid,
-      kind: 'vault',
+  _cancelVaultPullsForSubtree(relPath) {
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return;
+    const prefix = `${norm}/`;
+    for (const [key, job] of this._vaultPullQueue.entries()) {
+      if (key === norm || key.startsWith(prefix)) {
+        this._vaultPullQueue.delete(key);
+        for (const w of job.waiters || []) {
+          try { w.resolve(null); } catch (_) {}
+        }
+      }
+    }
+    for (const st of this.pendingTransfers.values()) {
+      if (st.kind === 'vault' && st.relPath) {
+        const stNorm = normalizeRelPath(st.relPath);
+        if (stNorm === norm || stNorm.startsWith(prefix)) {
+          st.cancelled = true;
+        }
+      }
+    }
+  }
+
+  _enqueueVaultPull({
+    relPath,
+    peerUuid = null,
+    priority = 2,
+    expectedSha256 = null,
+    expectedSize = 0,
+    editorName = 'Peer',
+  }) {
+    let norm;
+    try {
+      norm = normalizeRelPath(relPath);
+    } catch (_) {
+      return Promise.resolve(null);
+    }
+    if (!norm || this._stopped) return Promise.resolve(null);
+
+    const diskPath = safeResolvePath(this.vaultPaths.filesDir, norm);
+    const diskLp = toWinLongPath(diskPath);
+    if (expectedSha256 && fs.existsSync(diskLp)) {
+      try {
+        const st = fs.statSync(diskLp);
+        if (st.isFile() && st.size === Number(expectedSize ?? st.size)) {
+          if (sha256FileSync(diskPath) === expectedSha256) {
+            return Promise.resolve(diskPath);
+          }
+        }
+      } catch (_) {}
+    }
+
+    const existingJob = this._vaultPullQueue.get(norm);
+    if (existingJob) {
+      existingJob.priority = Math.min(existingJob.priority, priority);
+      if (peerUuid) existingJob.preferredPeerUuid = peerUuid;
+      if (expectedSha256) existingJob.expectedSha256 = expectedSha256;
+      if (expectedSize !== undefined) existingJob.expectedSize = Number(expectedSize || 0);
+      if (editorName) existingJob.editorName = editorName;
+      if (priority === 0) existingJob.nextRetryAt = 0;
+
+      const waiterPromise = new Promise((resolve, reject) => {
+        existingJob.waiters.push({ resolve, reject, priority });
+      });
+      this._pumpVaultPullQueue();
+      return waiterPromise;
+    }
+
+    let waiterResolve;
+    let waiterReject;
+    const promise = new Promise((resolve, reject) => {
+      waiterResolve = resolve;
+      waiterReject = reject;
+    });
+
+    this._vaultPullQueue.set(norm, {
+      relPath: norm,
+      priority,
+      preferredPeerUuid: peerUuid || null,
+      expectedSha256: expectedSha256 || null,
+      expectedSize: Number(expectedSize || 0),
+      editorName: editorName || 'Peer',
+      retries: 0,
+      nextRetryAt: 0,
+      waiters: [{ resolve: waiterResolve, reject: waiterReject, priority }],
+    });
+
+    this._pumpVaultPullQueue();
+    return promise;
+  }
+
+  _pumpVaultPullQueue() {
+    if (this._stopped || this.db?.closed) return;
+
+    while (this._inFlightVaultPulls.size < this.MAX_CONCURRENT_VAULT_PULLS) {
+      const now = Date.now();
+      let pickedJob = null;
+      for (const job of this._vaultPullQueue.values()) {
+        if (this._inFlightVaultPulls.has(job.relPath)) continue;
+        if (job.nextRetryAt > now) continue;
+        if (
+          !pickedJob ||
+          job.priority < pickedJob.priority ||
+          (job.priority === pickedJob.priority && job.expectedSize < pickedJob.expectedSize)
+        ) {
+          pickedJob = job;
+        }
+      }
+      if (!pickedJob) break;
+
+      this._vaultPullQueue.delete(pickedJob.relPath);
+      const execPromise = this._executeVaultPullJob(pickedJob).finally(() => {
+        this._inFlightVaultPulls.delete(pickedJob.relPath);
+        if (!this._stopped && !this.db?.closed) {
+          this._pumpVaultPullQueue();
+        }
+      });
+      this._inFlightVaultPulls.set(pickedJob.relPath, execPromise);
+    }
+
+    // Schedule earliest pending retry if any queued jobs are in backoff
+    let earliestRetryAt = Infinity;
+    for (const job of this._vaultPullQueue.values()) {
+      if (job.nextRetryAt > Date.now() && job.nextRetryAt < earliestRetryAt) {
+        earliestRetryAt = job.nextRetryAt;
+      }
+    }
+    if (Number.isFinite(earliestRetryAt)) {
+      const delay = Math.max(200, earliestRetryAt - Date.now());
+      if (this._vaultPullRetryTimer) clearTimeout(this._vaultPullRetryTimer);
+      this._vaultPullRetryTimer = setTimeout(() => {
+        this._vaultPullRetryTimer = null;
+        this._pumpVaultPullQueue();
+      }, delay);
+      if (this._vaultPullRetryTimer.unref) this._vaultPullRetryTimer.unref();
+    }
+  }
+
+  async _executeVaultPullJob(job) {
+    const waiters = job.waiters || [];
+    const resolveAll = (val) => {
+      for (const w of waiters) {
+        try { w.resolve(val); } catch (_) {}
+      }
+    };
+
+    try {
+      if (this._stopped || this.db?.closed) {
+        for (const w of waiters) {
+          try { w.reject(makeCodedError('STOPPED', 'MeshNetwork stopped')); } catch (_) {}
+        }
+        return null;
+      }
+
+      const node = this.db.getVaultNode(job.relPath);
+      const coveringTomb = typeof this.db.getCoveringVaultTombstone === 'function'
+        ? this.db.getCoveringVaultTombstone(job.relPath)
+        : null;
+      if (!node || node.is_dir || (coveringTomb && coveringTomb.lamport_ts >= (node.lamport_ts || 0))) {
+        resolveAll(null);
+        return null;
+      }
+
+      const diskPath = safeResolvePath(this.vaultPaths.filesDir, job.relPath);
+      const diskLp = toWinLongPath(diskPath);
+      const targetSha = node.sha256 || job.expectedSha256 || null;
+      const targetSize = Number(node.size ?? job.expectedSize ?? 0);
+      if (targetSha && fs.existsSync(diskLp)) {
+        try {
+          const st = fs.statSync(diskLp);
+          if (st.isFile() && st.size === targetSize && sha256FileSync(diskPath) === targetSha) {
+            resolveAll(diskPath);
+            return diskPath;
+          }
+        } catch (_) {}
+      }
+
+      const candidates = [];
+      const addCandidate = (uuid) => {
+        if (!uuid || uuid === this.myUuid || candidates.includes(uuid)) return;
+        const ws = this.peerSockets.get(uuid);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          candidates.push(uuid);
+        }
+      };
+      addCandidate(job.preferredPeerUuid);
+      addCandidate(node.owner_uuid);
+      const ownerPeer = node.owner_uuid ? this.db.getPeer(node.owner_uuid) : null;
+      if (ownerPeer?.gateway_uuid) addCandidate(ownerPeer.gateway_uuid);
+      for (const uuid of this.peerSockets.keys()) {
+        addCandidate(uuid);
+      }
+
+      let lastErr = null;
+      for (const peerUuid of candidates) {
+        if (this._stopped) break;
+        try {
+          const outPath = await this._requestTransfer({
+            peerUuid,
+            kind: 'vault',
+            relPath: job.relPath,
+            expectedSha256: targetSha,
+            editorName: node.owner_name || job.editorName || this.db.getPeer(peerUuid)?.display_name || 'Peer',
+          });
+          if (outPath && fs.existsSync(toWinLongPath(outPath))) {
+            resolveAll(outPath);
+            return outPath;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      // Reject urgent on-demand callers immediately while keeping background retries if under limit
+      const urgentWaiters = waiters.filter((w) => w.priority === 0);
+      const bgWaiters = waiters.filter((w) => w.priority !== 0);
+      for (const w of urgentWaiters) {
+        try {
+          w.reject(lastErr || makeCodedError('SYNC_PENDING', `File ${job.relPath} not yet synced from peers`));
+        } catch (_) {}
+      }
+
+      if (job.retries < 5 && !this._stopped && !this.db?.closed) {
+        const nextRetry = job.retries + 1;
+        const backoffMs = Math.min(1000 * Math.pow(2, job.retries), 16000);
+        const existingQueued = this._vaultPullQueue.get(job.relPath);
+        if (existingQueued) {
+          existingQueued.waiters.push(...bgWaiters);
+        } else {
+          this._vaultPullQueue.set(job.relPath, {
+            ...job,
+            priority: 2,
+            retries: nextRetry,
+            nextRetryAt: Date.now() + backoffMs,
+            waiters: bgWaiters,
+          });
+        }
+      } else {
+        for (const w of bgWaiters) {
+          try { w.resolve(null); } catch (_) {}
+        }
+      }
+      return null;
+    } catch (err) {
+      for (const w of waiters) {
+        try { w.reject(err); } catch (_) {}
+      }
+      return null;
+    }
+  }
+
+  _pullRemoteFileNode(peerUuid, node, priority = 2) {
+    if (!node || !node.rel_path || node.is_dir) return Promise.resolve(null);
+    return this._enqueueVaultPull({
       relPath: node.rel_path,
+      peerUuid,
+      priority,
       expectedSha256: node.sha256 || null,
+      expectedSize: Number(node.size || 0),
       editorName: node.owner_name || this.db.getPeer(peerUuid)?.display_name || 'Peer',
-    }).catch(() => {});
+    }).catch(() => null);
+  }
+
+  async ensureVaultFileAvailable(relPath, preferredPeerUuid = null) {
+    if (this._stopped || this.db?.closed) return null;
+    const norm = normalizeRelPath(relPath);
+    if (!norm) return null;
+
+    const node = this.db.getVaultNode(norm);
+    if (!node || node.is_dir) return null;
+
+    const diskPath = safeResolvePath(this.vaultPaths.filesDir, norm);
+    const diskLp = toWinLongPath(diskPath);
+    const hasPendingUpdate = this._inFlightVaultPulls.has(norm) || this._vaultPullQueue.has(norm);
+
+    if (fs.existsSync(diskLp) && !hasPendingUpdate) {
+      try {
+        const st = fs.statSync(diskLp);
+        if (st.isFile()) {
+          const expectedSize = Number(node.size || 0);
+          const sizeMatches = expectedSize === 0 ? st.size === 0 : st.size === expectedSize;
+          if (sizeMatches) {
+            if (!node.sha256 || st.size > 5 * 1024 * 1024 || sha256FileSync(diskPath) === node.sha256) {
+              return diskPath;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (this._inFlightVaultPulls.has(norm)) {
+      try {
+        await this._inFlightVaultPulls.get(norm);
+      } catch (_) {}
+      if (fs.existsSync(diskLp)) {
+        try {
+          const st = fs.statSync(diskLp);
+          const expectedSize = Number(node.size || 0);
+          if (st.isFile() && (expectedSize === 0 ? st.size === 0 : st.size === expectedSize)) {
+            if (!node.sha256 || st.size > 5 * 1024 * 1024 || sha256FileSync(diskPath) === node.sha256) {
+              return diskPath;
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (this.peerSockets.size === 0) {
+      return fs.existsSync(diskLp) ? diskPath : null;
+    }
+
+    try {
+      await this._enqueueVaultPull({
+        relPath: norm,
+        peerUuid: preferredPeerUuid || node.owner_uuid || null,
+        priority: 0,
+        expectedSha256: node.sha256 || null,
+        expectedSize: Number(node.size || 0),
+        editorName: node.owner_name || 'Peer',
+      });
+    } catch (_) {
+      return fs.existsSync(diskLp) ? diskPath : null;
+    }
+
+    return fs.existsSync(diskLp) ? diskPath : null;
+  }
+
+  _reconcileMissingVaultFiles(preferredPeerUuid = null) {
+    if (this._stopped || this.db?.closed || this.peerSockets.size === 0) return;
+    let allNodes = [];
+    try {
+      allNodes = this.db.getAllVaultNodes();
+    } catch (_) {
+      return;
+    }
+    const missingFiles = [];
+    for (const n of allNodes) {
+      if (!n || n.is_dir || !n.rel_path) continue;
+      if (typeof this.db.getCoveringVaultTombstone === 'function') {
+        const tb = this.db.getCoveringVaultTombstone(n.rel_path);
+        if (tb && tb.lamport_ts >= (n.lamport_ts || 0)) continue;
+      }
+      const diskPath = safeResolvePath(this.vaultPaths.filesDir, n.rel_path);
+      const diskLp = toWinLongPath(diskPath);
+      let needsPull = !fs.existsSync(diskLp);
+      if (!needsPull && Number(n.size || 0) > 0) {
+        try {
+          const st = fs.statSync(diskLp);
+          if (!st.isFile() || st.size !== Number(n.size)) {
+            needsPull = true;
+          }
+        } catch (_) {
+          needsPull = true;
+        }
+      }
+      if (needsPull) {
+        missingFiles.push(n);
+      }
+    }
+
+    missingFiles.sort((a, b) => Number(a.size || 0) - Number(b.size || 0));
+    for (const n of missingFiles) {
+      this._pullRemoteFileNode(preferredPeerUuid || n.owner_uuid, n, 2);
+    }
   }
 
   async ensureChatBlobAvailable(blobId, fileName, preferredPeerUuid = null) {
@@ -2842,10 +3676,26 @@ class MeshNetwork extends EventEmitter {
 
       const transferId = generateUuid();
       const stagingPath = path.join(this.vaultPaths.stagingDir, `${transferId}.part`);
-      fs.mkdirSync(this.vaultPaths.stagingDir, { recursive: true });
-      const fd = fs.openSync(stagingPath, 'w');
+      fs.mkdirSync(toWinLongPath(this.vaultPaths.stagingDir), { recursive: true });
+      const fd = fs.openSync(toWinLongPath(stagingPath), 'w');
 
-      this.pendingTransfers.set(transferId, {
+      const resetStallTimer = (st) => {
+        if (st.stallTimer) clearTimeout(st.stallTimer);
+        st.stallTimer = setTimeout(() => {
+          const cur = this.pendingTransfers.get(transferId);
+          if (!cur) return;
+          this.pendingTransfers.delete(transferId);
+          try {
+            if (cur.fd !== undefined && cur.fd !== null) fs.closeSync(cur.fd);
+            const lp = cur.stagingPath ? toWinLongPath(cur.stagingPath) : null;
+            if (lp && fs.existsSync(lp)) fs.unlinkSync(lp);
+          } catch (_) {}
+          cur.reject(makeCodedError('TRANSFER_TIMEOUT', 'Chunk transfer stalled and timed out'));
+        }, 30000);
+        if (st.stallTimer.unref) st.stallTimer.unref();
+      };
+
+      const state = {
         transferId,
         peerUuid,
         kind,
@@ -2858,9 +3708,15 @@ class MeshNetwork extends EventEmitter {
         fd,
         receivedBytes: 0,
         totalSize: 0,
+        cancelled: false,
+        stallTimer: null,
+        resetStallTimer: null,
         resolve,
         reject,
-      });
+      };
+      state.resetStallTimer = () => resetStallTimer(state);
+      this.pendingTransfers.set(transferId, state);
+      resetStallTimer(state);
 
       this._sendRaw(ws, {
         type: 'CHUNK_REQ',
@@ -2878,7 +3734,7 @@ class MeshNetwork extends EventEmitter {
     return promise;
   }
 
-  _handleChunkRequest(ws, msg) {
+  async _handleChunkRequest(ws, msg) {
     const { transferId, kind, relPath, blobId, fileName } = msg;
     let sourcePath;
     try {
@@ -2896,12 +3752,13 @@ class MeshNetwork extends EventEmitter {
       return;
     }
 
-    if (!fs.existsSync(sourcePath)) {
+    const sourceLp = toWinLongPath(sourcePath);
+    if (!fs.existsSync(sourceLp)) {
       this._sendRaw(ws, { type: 'CHUNK_ERROR', transferId, error: 'FILE_NOT_FOUND' });
       return;
     }
 
-    const stat = fs.statSync(sourcePath);
+    const stat = fs.statSync(sourceLp);
     if (!stat.isFile()) {
       this._sendRaw(ws, { type: 'CHUNK_ERROR', transferId, error: 'NOT_A_FILE' });
       return;
@@ -2910,25 +3767,38 @@ class MeshNetwork extends EventEmitter {
     const totalSize = stat.size;
     const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
     const hash = crypto.createHash('sha256');
-    const fd = fs.openSync(sourcePath, 'r');
+    let fh = null;
 
     try {
+      fh = await fs.promises.open(sourceLp, 'r');
       const buf = Buffer.allocUnsafe(CHUNK_SIZE);
       let index = 0;
       if (totalSize === 0) {
-        this._sendRaw(ws, {
-          type: 'CHUNK_DATA',
-          transferId,
-          index: 0,
-          totalChunks: 1,
-          totalSize: 0,
-          dataBase64: '',
-        });
+        if (!this._stopped && ws.readyState === WebSocket.OPEN) {
+          this._sendRaw(ws, {
+            type: 'CHUNK_DATA',
+            transferId,
+            index: 0,
+            totalChunks: 1,
+            totalSize: 0,
+            dataBase64: '',
+          });
+        }
       } else {
-        let bytesRead = 0;
-        while ((bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, null)) > 0) {
+        let position = 0;
+        let loopCount = 0;
+        while (!this._stopped && ws.readyState === WebSocket.OPEN) {
+          const { bytesRead } = await fh.read(buf, 0, CHUNK_SIZE, position);
+          if (!bytesRead) break;
+          position += bytesRead;
           const slice = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
           hash.update(slice);
+
+          while (!this._stopped && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 2 * 1024 * 1024) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          if (this._stopped || ws.readyState !== WebSocket.OPEN) return;
+
           this._sendRaw(ws, {
             type: 'CHUNK_DATA',
             transferId,
@@ -2937,27 +3807,40 @@ class MeshNetwork extends EventEmitter {
             totalSize,
             dataBase64: slice.toString('base64'),
           });
-          index++;
+          index += 1;
+          loopCount += 1;
+          if (loopCount % 8 === 0) {
+            await new Promise((r) => setImmediate(r));
+          }
         }
       }
-      this._sendRaw(ws, {
-        type: 'CHUNK_DONE',
-        transferId,
-        sha256: hash.digest('hex'),
-        totalSize,
-        totalChunks,
-      });
+      if (!this._stopped && ws.readyState === WebSocket.OPEN) {
+        this._sendRaw(ws, {
+          type: 'CHUNK_DONE',
+          transferId,
+          sha256: hash.digest('hex'),
+          totalSize,
+          totalChunks,
+        });
+      }
+    } catch (err) {
+      if (!this._stopped && ws.readyState === WebSocket.OPEN) {
+        this._sendRaw(ws, { type: 'CHUNK_ERROR', transferId, error: err?.message || 'READ_FAILED' });
+      }
     } finally {
-      fs.closeSync(fd);
+      if (fh) {
+        try { await fh.close(); } catch (_) {}
+      }
     }
   }
 
   _handleChunkData(msg) {
     const st = this.pendingTransfers.get(msg.transferId);
     if (!st) return;
+    if (typeof st.resetStallTimer === 'function') st.resetStallTimer();
 
     const buf = msg.dataBase64 ? Buffer.from(msg.dataBase64, 'base64') : Buffer.alloc(0);
-    if (buf.length > 0) {
+    if (buf.length > 0 && st.fd !== null && st.fd !== undefined) {
       fs.writeSync(st.fd, buf, 0, buf.length);
     }
     st.receivedBytes += buf.length;
@@ -2982,32 +3865,67 @@ class MeshNetwork extends EventEmitter {
     const st = this.pendingTransfers.get(msg.transferId);
     if (!st) return;
     this.pendingTransfers.delete(msg.transferId);
+    if (st.stallTimer) clearTimeout(st.stallTimer);
 
+    const stagingLp = toWinLongPath(st.stagingPath);
     try {
-      fs.closeSync(st.fd);
-      st.fd = null;
+      if (st.fd !== null && st.fd !== undefined) {
+        fs.closeSync(st.fd);
+        st.fd = null;
+      }
+
+      if (st.cancelled || this._stopped || this.db?.closed) {
+        try { if (fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp); } catch (_) {}
+        st.resolve(null);
+        return;
+      }
+
       const actualSha = sha256FileSync(st.stagingPath);
       const expected = st.expectedSha256 || msg.sha256;
       if (expected && actualSha !== expected) {
-        fs.unlinkSync(st.stagingPath);
+        try { if (fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp); } catch (_) {}
         st.reject(makeCodedError('SHA256_MISMATCH', 'Transferred file SHA-256 verification failed'));
         return;
       }
 
       if (st.kind === 'vault') {
-        const destPath = safeResolvePath(this.vaultPaths.filesDir, st.relPath);
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        this.suppressWatch(st.relPath, 2000);
-        fs.renameSync(st.stagingPath, destPath);
-
         const existingNode = this.db.getVaultNode(st.relPath);
-        if (existingNode) {
-          this.db.upsertVaultNode({
-            ...existingNode,
-            size: fs.statSync(destPath).size,
-            sha256: actualSha,
-          });
+        const coveringTomb = typeof this.db.getCoveringVaultTombstone === 'function'
+          ? this.db.getCoveringVaultTombstone(st.relPath)
+          : null;
+        if (
+          !existingNode ||
+          existingNode.is_dir ||
+          (coveringTomb && coveringTomb.lamport_ts >= (existingNode.lamport_ts || 0))
+        ) {
+          // Guard against resurrecting a deleted/moved file after in-flight download finishes
+          try { if (fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp); } catch (_) {}
+          st.resolve(null);
+          return;
         }
+        if (
+          existingNode.sha256 &&
+          st.expectedSha256 &&
+          existingNode.sha256 !== st.expectedSha256 &&
+          actualSha !== existingNode.sha256
+        ) {
+          // Superseded by a newer version while downloading
+          try { if (fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp); } catch (_) {}
+          st.resolve(null);
+          return;
+        }
+
+        const destPath = safeResolvePath(this.vaultPaths.filesDir, st.relPath);
+        const destLp = toWinLongPath(destPath);
+        fs.mkdirSync(toWinLongPath(path.dirname(destPath)), { recursive: true });
+        this.suppressWatch(st.relPath, 3500);
+        moveDiskPathSafe(st.stagingPath, destPath);
+
+        this.db.upsertVaultNode({
+          ...existingNode,
+          size: fs.statSync(destLp).size,
+          sha256: actualSha,
+        });
         this.emit('vault:changed', { relPath: st.relPath });
         this.emit('vault:remote-updated', {
           relPath: st.relPath,
@@ -3020,13 +3938,13 @@ class MeshNetwork extends EventEmitter {
           this.vaultPaths.chatBlobsDir,
           `${st.blobId}/${st.fileName}`
         );
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        fs.renameSync(st.stagingPath, destPath);
+        fs.mkdirSync(toWinLongPath(path.dirname(destPath)), { recursive: true });
+        moveDiskPathSafe(st.stagingPath, destPath);
         st.resolve(destPath);
       }
     } catch (err) {
       try {
-        if (st.stagingPath && fs.existsSync(st.stagingPath)) fs.unlinkSync(st.stagingPath);
+        if (fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp);
       } catch (_) {}
       st.reject(err);
     }
@@ -3036,9 +3954,11 @@ class MeshNetwork extends EventEmitter {
     const st = this.pendingTransfers.get(msg.transferId);
     if (!st) return;
     this.pendingTransfers.delete(msg.transferId);
+    if (st.stallTimer) clearTimeout(st.stallTimer);
     try {
       if (st.fd !== null && st.fd !== undefined) fs.closeSync(st.fd);
-      if (st.stagingPath && fs.existsSync(st.stagingPath)) fs.unlinkSync(st.stagingPath);
+      const stagingLp = toWinLongPath(st.stagingPath);
+      if (st.stagingPath && fs.existsSync(stagingLp)) fs.unlinkSync(stagingLp);
     } catch (_) {}
     st.reject(makeCodedError('TRANSFER_FAILED', msg.error || 'Chunk transfer failed'));
   }
@@ -3057,24 +3977,37 @@ class MeshNetwork extends EventEmitter {
   }
 
   _isSuppressed(relPath) {
-    const exp = this.suppressedPaths.get(relPath);
-    if (!exp) return false;
-    if (Date.now() > exp) {
-      this.suppressedPaths.delete(relPath);
-      return false;
+    const now = Date.now();
+    for (const [k, exp] of this.suppressedPaths.entries()) {
+      if (now > exp) this.suppressedPaths.delete(k);
     }
-    return true;
+    try {
+      for (const anc of getAncestorPaths(relPath, true)) {
+        const exp = this.suppressedPaths.get(anc);
+        if (exp && now <= exp) return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   _scanLocalVaultDisk() {
-    if (!fs.existsSync(this.vaultPaths.filesDir)) return;
+    const rootLp = toWinLongPath(this.vaultPaths.filesDir);
+    if (!fs.existsSync(rootLp)) return;
+    const activeTrashPaths = new Set(
+      this.db.getTrashItems().map((t) => normalizeRelPath(t.original_rel_path)).filter(Boolean)
+    );
     const walk = (dir) => {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = fs.readdirSync(toWinLongPath(dir), { withFileTypes: true });
       for (const entry of entries) {
         if (entry.name.startsWith('.') || entry.name.startsWith('~$')) continue;
         const full = path.join(dir, entry.name);
         const rel = normalizeRelPath(path.relative(this.vaultPaths.filesDir, full));
         if (!rel) continue;
+        if (typeof this.db.getCoveringVaultTombstone === 'function' && this.db.getCoveringVaultTombstone(rel)) {
+          continue;
+        }
+        const inActiveTrash = getAncestorPaths(rel, true).some((anc) => activeTrashPaths.has(anc));
+        if (inActiveTrash) continue;
         const existing = this.db.getVaultNode(rel);
         if (entry.isDirectory()) {
           if (!existing) {
@@ -3089,7 +4022,7 @@ class MeshNetwork extends EventEmitter {
           }
           walk(full);
         } else if (entry.isFile()) {
-          const stat = fs.statSync(full);
+          const stat = fs.statSync(toWinLongPath(full));
           if (!existing) {
             const sha = sha256FileSync(full);
             this.db.upsertVaultNode({
@@ -3128,8 +4061,9 @@ class MeshNetwork extends EventEmitter {
         return;
       }
       if (!relPath || this._isSuppressed(relPath)) return;
-      if (!fs.existsSync(fullPath)) return;
-      const stat = fs.statSync(fullPath);
+      const fullLp = toWinLongPath(fullPath);
+      if (!fs.existsSync(fullLp)) return;
+      const stat = fs.statSync(fullLp);
       if (!stat.isFile()) return;
 
       const sha = sha256FileSync(fullPath);
@@ -3138,6 +4072,9 @@ class MeshNetwork extends EventEmitter {
         return;
       }
 
+      if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+        this.db.deleteVaultTombstonesForSubtree(relPath);
+      }
       const id = this.db.getIdentity() || this.identity;
       const saved = this.db.upsertVaultNode({
         ...(existing || {}),
@@ -3153,7 +4090,7 @@ class MeshNetwork extends EventEmitter {
         updated_at: Date.now(),
       });
 
-      this.broadcast({ type: 'VAULT_FILE_UPDATE', node: saved });
+      this.broadcast({ type: 'VAULT_FILE_UPDATE', node: saved, lamportTs: saved.lamport_ts });
       this.emit('vault:changed', { relPath });
     };
 
@@ -3168,6 +4105,9 @@ class MeshNetwork extends EventEmitter {
       if (!relPath || this._isSuppressed(relPath)) return;
       if (this.db.getVaultNode(relPath)) return;
 
+      if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+        this.db.deleteVaultTombstonesForSubtree(relPath);
+      }
       const id = this.db.getIdentity() || this.identity;
       const saved = this.db.upsertVaultNode({
         rel_path: relPath,
@@ -3177,7 +4117,7 @@ class MeshNetwork extends EventEmitter {
         perm_mode: 'public',
         lamport_ts: this.db.nextLamportTs(),
       });
-      this.broadcast({ type: 'VAULT_DIR_CREATE', node: saved });
+      this.broadcast({ type: 'VAULT_DIR_CREATE', node: saved, lamportTs: saved.lamport_ts });
       this.emit('vault:changed', { relPath });
     };
 
@@ -3254,7 +4194,11 @@ class MeshNetwork extends EventEmitter {
       details: { permMode: updated.perm_mode, hasPassword: Boolean(updated.password_hash) },
     });
 
-    this.broadcast({ type: 'VAULT_ACL_UPDATE', node: updated });
+    const aclMsg = this._attachVaultAuth(
+      { type: 'VAULT_ACL_UPDATE', node: updated },
+      { actorUuid, target: norm, lamportTs: updated.lamport_ts }
+    );
+    this.broadcast(aclMsg);
     this.emit('vault:changed', { relPath: norm });
     return updated;
   }
@@ -3544,9 +4488,12 @@ class MeshNetwork extends EventEmitter {
       throw makeCodedError('ALREADY_EXISTS', `Folder already exists: ${relPath}`);
     }
 
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(relPath);
+    }
     const diskPath = safeResolvePath(this.vaultPaths.filesDir, relPath);
-    this.suppressWatch(relPath, 1500);
-    fs.mkdirSync(diskPath, { recursive: true });
+    this.suppressWatch(relPath, 2500);
+    fs.mkdirSync(toWinLongPath(diskPath), { recursive: true });
 
     const actor = actorUuid === this.myUuid ? this.db.getIdentity() : this.db.getPeer(actorUuid);
     const saved = this.db.upsertVaultNode({
@@ -3567,16 +4514,10 @@ class MeshNetwork extends EventEmitter {
       targetPath: relPath,
     });
 
-    const dirMsg = { type: 'VAULT_DIR_CREATE', node: saved };
-    if (actorUuid && actorUuid !== this.myUuid) {
-      dirMsg.actorUuid = actorUuid;
-      dirMsg.actorProof = this._signActorProof(
-        actorUuid,
-        'VAULT_DIR_CREATE',
-        saved.rel_path,
-        saved.lamport_ts
-      );
-    }
+    const dirMsg = this._attachVaultAuth(
+      { type: 'VAULT_DIR_CREATE', node: saved },
+      { actorUuid, target: saved.rel_path, lamportTs: saved.lamport_ts, unlockedSet }
+    );
     this.broadcast(dirMsg);
     this.emit('vault:changed', { relPath });
     return saved;
@@ -3607,15 +4548,30 @@ class MeshNetwork extends EventEmitter {
       throw makeCodedError('ALREADY_EXISTS', `Target name already exists: ${newNorm}`);
     }
 
+    this._cancelVaultPullsForSubtree(oldNorm);
     const oldDisk = safeResolvePath(this.vaultPaths.filesDir, oldNorm);
     const newDisk = safeResolvePath(this.vaultPaths.filesDir, newNorm);
-    this.suppressWatch(oldNorm, 1500);
-    this.suppressWatch(newNorm, 1500);
-    if (fs.existsSync(oldDisk)) {
+    this.suppressWatch(oldNorm, 3500);
+    this.suppressWatch(newNorm, 3500);
+    if (fs.existsSync(toWinLongPath(oldDisk))) {
       moveDiskPathSafe(oldDisk, newDisk);
     }
 
     const updatedNodes = this.db.renameVaultNodeSubtree(oldNorm, newNorm, actorUuid);
+    const renameLamport = this.db.nextLamportTs();
+    if (typeof this.db.upsertVaultTombstone === 'function') {
+      this.db.upsertVaultTombstone({
+        rel_path: oldNorm,
+        lamport_ts: renameLamport,
+        deleted_at: Date.now(),
+        actor_uuid: actorUuid,
+        reason: 'rename',
+      });
+    }
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(newNorm);
+    }
+
     const actor = actorUuid === this.myUuid ? this.db.getIdentity() : this.db.getPeer(actorUuid);
     this.db.addAuditLog({
       eventType: 'node_renamed',
@@ -3625,13 +4581,24 @@ class MeshNetwork extends EventEmitter {
       details: { from: oldNorm, to: newNorm },
     });
 
-    this.broadcast({
-      type: 'VAULT_NODE_RENAME',
-      oldRelPath: oldNorm,
-      newRelPath: newNorm,
-      updatedNodes,
-    });
-    this.emit('vault:changed', { relPath: newNorm });
+    const renameMsg = this._attachVaultAuth(
+      {
+        type: 'VAULT_NODE_RENAME',
+        oldRelPath: oldNorm,
+        newRelPath: newNorm,
+        updatedNodes,
+        lamportTs: renameLamport,
+      },
+      {
+        actorUuid,
+        target: `${oldNorm}->${newNorm}`,
+        lamportTs: renameLamport,
+        unlockedSet,
+        targetPaths: [oldNorm, newNorm],
+      }
+    );
+    this.broadcast(renameMsg);
+    this.emit('vault:changed', { relPath: newNorm, oldRelPath: oldNorm });
     return this.db.getVaultNode(newNorm);
   }
 
@@ -3735,25 +4702,59 @@ class MeshNetwork extends EventEmitter {
 
       const srcDisk = safeResolvePath(this.vaultPaths.filesDir, srcRel);
       const destDisk = safeResolvePath(this.vaultPaths.filesDir, finalRel);
-      this.suppressWatch(srcRel, 1500);
-      this.suppressWatch(finalRel, 1500);
+      this.suppressWatch(srcRel, 3500);
+      this.suppressWatch(finalRel, 3500);
 
       if (mode === 'move') {
+        this._cancelVaultPullsForSubtree(srcRel);
         if (targetExists && conflictStrategy === 'overwrite') {
+          this._cancelVaultPullsForSubtree(finalRel);
           removeDiskPathSafe(destDisk);
           this.db.deleteVaultNodeSubtree(finalRel);
         }
         moveDiskPathSafe(srcDisk, destDisk);
         const updatedNodes = this.db.renameVaultNodeSubtree(srcRel, finalRel, actorUuid);
-        this.broadcast({
-          type: 'VAULT_NODE_MOVE',
-          oldRelPath: srcRel,
-          newRelPath: finalRel,
-          updatedNodes,
-        });
+        const moveLamport = this.db.nextLamportTs();
+        if (typeof this.db.upsertVaultTombstone === 'function') {
+          this.db.upsertVaultTombstone({
+            rel_path: srcRel,
+            lamport_ts: moveLamport,
+            deleted_at: Date.now(),
+            actor_uuid: actorUuid,
+            reason: 'move',
+          });
+        }
+        if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+          this.db.deleteVaultTombstonesForSubtree(finalRel);
+        }
+        const moveMsg = this._attachVaultAuth(
+          {
+            type: 'VAULT_NODE_MOVE',
+            oldRelPath: srcRel,
+            newRelPath: finalRel,
+            updatedNodes,
+            lamportTs: moveLamport,
+          },
+          {
+            actorUuid,
+            target: `${srcRel}->${finalRel}`,
+            lamportTs: moveLamport,
+            unlockedSet,
+            targetPaths: [srcRel, finalRel],
+          }
+        );
+        this.broadcast(moveMsg);
         results.push(finalRel);
       } else {
-        this._copySubtreeToVault(srcDisk, srcRel, finalRel, finalName, actorUuid, actor?.display_name || '');
+        this._copySubtreeToVault(
+          srcDisk,
+          srcRel,
+          finalRel,
+          finalName,
+          actorUuid,
+          actor?.display_name || '',
+          unlockedSet
+        );
         results.push(finalRel);
       }
 
@@ -3770,13 +4771,18 @@ class MeshNetwork extends EventEmitter {
     return { ok: true, results };
   }
 
-  _copySubtreeToVault(srcDisk, srcRel, destRel, destName, actorUuid, actorName) {
-    const stat = fs.statSync(srcDisk);
+  _copySubtreeToVault(srcDisk, srcRel, destRel, destName, actorUuid, actorName, unlockedSet = null) {
+    const srcLp = toWinLongPath(srcDisk);
+    const stat = fs.statSync(srcLp);
     const destDisk = safeResolvePath(this.vaultPaths.filesDir, destRel);
-    this.suppressWatch(destRel, 1500);
+    const destLp = toWinLongPath(destDisk);
+    this.suppressWatch(destRel, 3500);
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(destRel);
+    }
 
     if (stat.isDirectory()) {
-      fs.mkdirSync(destDisk, { recursive: true });
+      fs.mkdirSync(destLp, { recursive: true });
       const dirNode = this.db.upsertVaultNode({
         rel_path: destRel,
         name: destName,
@@ -3786,21 +4792,27 @@ class MeshNetwork extends EventEmitter {
         perm_mode: 'public',
         lamport_ts: this.db.nextLamportTs(),
       });
-      this.broadcast({ type: 'VAULT_DIR_CREATE', node: dirNode });
+      this.broadcast(
+        this._attachVaultAuth(
+          { type: 'VAULT_DIR_CREATE', node: dirNode },
+          { actorUuid, target: dirNode.rel_path, lamportTs: dirNode.lamport_ts, unlockedSet }
+        )
+      );
 
-      for (const child of fs.readdirSync(srcDisk)) {
+      for (const child of fs.readdirSync(srcLp)) {
         this._copySubtreeToVault(
           path.join(srcDisk, child),
           `${srcRel}/${child}`,
           `${destRel}/${child}`,
           child,
           actorUuid,
-          actorName
+          actorName,
+          unlockedSet
         );
       }
     } else {
-      fs.mkdirSync(path.dirname(destDisk), { recursive: true });
-      fs.copyFileSync(srcDisk, destDisk);
+      fs.mkdirSync(toWinLongPath(path.dirname(destDisk)), { recursive: true });
+      fs.copyFileSync(srcLp, destLp);
       const sha = sha256FileSync(destDisk);
       const fileNode = this.db.upsertVaultNode({
         rel_path: destRel,
@@ -3813,31 +4825,39 @@ class MeshNetwork extends EventEmitter {
         perm_mode: 'public',
         lamport_ts: this.db.nextLamportTs(),
       });
-      this.broadcast({ type: 'VAULT_FILE_UPDATE', node: fileNode });
+      this.broadcast(
+        this._attachVaultAuth(
+          { type: 'VAULT_FILE_UPDATE', node: fileNode },
+          { actorUuid, target: fileNode.rel_path, lamportTs: fileNode.lamport_ts, unlockedSet }
+        )
+      );
     }
   }
 
   broadcastVaultFileSaved(relPath, info = {}) {
     const norm = normalizeRelPath(relPath);
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(norm);
+    }
     if (info && info.node) {
       const msgType = info.node.is_dir ? 'VAULT_DIR_CREATE' : 'VAULT_FILE_UPDATE';
       const actorUuid = info.actorUuid || info.node.owner_uuid || this.myUuid;
-      const payload = { type: msgType, node: info.node };
-      if (actorUuid && actorUuid !== this.myUuid) {
-        payload.actorUuid = actorUuid;
-        payload.actorProof = this._signActorProof(
+      const payload = this._attachVaultAuth(
+        { type: msgType, node: info.node },
+        {
           actorUuid,
-          msgType,
-          info.node.rel_path,
-          info.node.lamport_ts
-        );
-      }
+          target: info.node.rel_path,
+          lamportTs: info.node.lamport_ts,
+          unlockedSet: info.unlockedSet || null,
+        }
+      );
       this.broadcast(payload);
       this.emit('vault:changed', { relPath: norm });
       return info.node;
     }
 
     const diskPath = safeResolvePath(this.vaultPaths.filesDir, norm);
+    const diskLp = toWinLongPath(diskPath);
     const existing = this.db.getVaultNode(norm);
     const id = this.db.getIdentity() || this.identity;
     const actorUuid = info.actorUuid || existing?.owner_uuid || id?.uuid || this.myUuid;
@@ -3845,8 +4865,8 @@ class MeshNetwork extends EventEmitter {
 
     let size = info.size;
     let sha256 = info.sha256;
-    if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
-      if (size === undefined) size = fs.statSync(diskPath).size;
+    if (fs.existsSync(diskLp) && fs.statSync(diskLp).isFile()) {
+      if (size === undefined) size = fs.statSync(diskLp).size;
       if (!sha256) sha256 = sha256FileSync(diskPath);
     }
 
@@ -3866,16 +4886,15 @@ class MeshNetwork extends EventEmitter {
     });
 
     const msgType = saved.is_dir ? 'VAULT_DIR_CREATE' : 'VAULT_FILE_UPDATE';
-    const payload = { type: msgType, node: saved };
-    if (actorUuid && actorUuid !== this.myUuid) {
-      payload.actorUuid = actorUuid;
-      payload.actorProof = this._signActorProof(
+    const payload = this._attachVaultAuth(
+      { type: msgType, node: saved },
+      {
         actorUuid,
-        msgType,
-        saved.rel_path,
-        saved.lamport_ts
-      );
-    }
+        target: saved.rel_path,
+        lamportTs: saved.lamport_ts,
+        unlockedSet: info.unlockedSet || null,
+      }
+    );
     this.broadcast(payload);
     this.emit('vault:changed', { relPath: norm });
     return saved;
@@ -3897,6 +4916,7 @@ class MeshNetwork extends EventEmitter {
     }
 
     this.assertNotUnderLiveEdit(norm, actorUuid);
+    this._cancelVaultPullsForSubtree(norm);
 
     const ancestorPaths = getAncestorPaths(norm, true);
     const chainNodes = ancestorPaths
@@ -3931,9 +4951,19 @@ class MeshNetwork extends EventEmitter {
     }
 
     this.db.deleteVaultNodeSubtree(norm);
+    const deleteLamport = this.db.nextLamportTs();
+    const now = Date.now();
+    if (typeof this.db.upsertVaultTombstone === 'function') {
+      this.db.upsertVaultTombstone({
+        rel_path: norm,
+        lamport_ts: deleteLamport,
+        deleted_at: now,
+        actor_uuid: actorUuid,
+        reason: 'trash',
+      });
+    }
 
     const actor = actorUuid === this.myUuid ? this.db.getIdentity() : this.db.getPeer(actorUuid);
-    const now = Date.now();
     const trashItem = this.db.insertTrashItem({
       id: trashId,
       original_rel_path: norm,
@@ -3958,7 +4988,11 @@ class MeshNetwork extends EventEmitter {
       targetId: trashId,
     });
 
-    this.broadcast({ type: 'TRASH_ADD', trashItem });
+    const trashMsg = this._attachVaultAuth(
+      { type: 'TRASH_ADD', trashItem, lamportTs: deleteLamport },
+      { actorUuid, target: norm, lamportTs: deleteLamport, unlockedSet }
+    );
+    this.broadcast(trashMsg);
     this.emit('vault:changed', { relPath: norm });
     this.emit('trash:changed');
     return trashItem;
@@ -3968,8 +5002,7 @@ class MeshNetwork extends EventEmitter {
     const expired = this.db.purgeExpiredTrash(Date.now());
     for (const item of expired) {
       try {
-        const dir = safeResolvePath(this.vaultPaths.trashDir, item.id);
-        fs.rmSync(dir, { recursive: true, force: true });
+        removeDiskPathSafe(safeResolvePath(this.vaultPaths.trashDir, item.id));
       } catch (_) {}
     }
     return expired;
@@ -3999,13 +5032,17 @@ class MeshNetwork extends EventEmitter {
 
     let restoreRootRel = item.original_rel_path;
     const targetDiskCheck = safeResolvePath(this.vaultPaths.filesDir, restoreRootRel);
-    if (this.db.getVaultNode(restoreRootRel) || fs.existsSync(targetDiskCheck)) {
+    if (this.db.getVaultNode(restoreRootRel) || fs.existsSync(toWinLongPath(targetDiskCheck))) {
       const parent = getParentRelPath(restoreRootRel);
       restoreRootRel = this._pickNonCollidingName(parent, item.name, item.is_dir).relPath;
     }
 
+    if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+      this.db.deleteVaultTombstonesForSubtree(restoreRootRel);
+    }
+
     const restoreDisk = safeResolvePath(this.vaultPaths.filesDir, restoreRootRel);
-    this.suppressWatch(restoreRootRel, 2000);
+    this.suppressWatch(restoreRootRel, 3500);
     fs.mkdirSync(toWinLongPath(path.dirname(restoreDisk)), { recursive: true });
     if (fs.existsSync(toWinLongPath(trashSrc))) {
       moveDiskPathSafe(trashSrc, restoreDisk);
@@ -4020,7 +5057,7 @@ class MeshNetwork extends EventEmitter {
     const parentAncestors = getAncestorPaths(restoreRootRel, false);
     for (const anc of parentAncestors) {
       if (!this.db.getVaultNode(anc)) {
-        fs.mkdirSync(safeResolvePath(this.vaultPaths.filesDir, anc), { recursive: true });
+        fs.mkdirSync(toWinLongPath(safeResolvePath(this.vaultPaths.filesDir, anc)), { recursive: true });
         this.db.upsertVaultNode({
           rel_path: anc,
           is_dir: true,
@@ -4040,7 +5077,10 @@ class MeshNetwork extends EventEmitter {
             ? ''
             : n.rel_path.slice(item.original_rel_path.length);
         const rel = `${restoreRootRel}${suffix}`;
-        this.suppressWatch(rel, 2000);
+        this.suppressWatch(rel, 3500);
+        if (typeof this.db.deleteVaultTombstonesForSubtree === 'function') {
+          this.db.deleteVaultTombstonesForSubtree(rel);
+        }
         const saved = this.db.upsertVaultNode({
           ...n,
           rel_path: rel,
@@ -4064,6 +5104,7 @@ class MeshNetwork extends EventEmitter {
     }
 
     this.db.deleteTrashItem(trashId);
+    const restoreLamport = this.db.nextLamportTs();
 
     const actor = actorUuid === this.myUuid ? this.db.getIdentity() : this.db.getPeer(actorUuid);
     this.db.addAuditLog({
@@ -4074,9 +5115,19 @@ class MeshNetwork extends EventEmitter {
       targetId: trashId,
     });
 
-    this.broadcast({ type: 'TRASH_RESTORE', trashId, restoredNodes });
+    const restoreMsg = this._attachVaultAuth(
+      { type: 'TRASH_RESTORE', trashId, restoredNodes, lamportTs: restoreLamport },
+      { actorUuid, target: trashId, lamportTs: restoreLamport }
+    );
+    this.broadcast(restoreMsg);
     for (const n of restoredNodes) {
-      this.broadcast({ type: n.is_dir ? 'VAULT_DIR_CREATE' : 'VAULT_FILE_UPDATE', node: n });
+      const nType = n.is_dir ? 'VAULT_DIR_CREATE' : 'VAULT_FILE_UPDATE';
+      this.broadcast(
+        this._attachVaultAuth(
+          { type: nType, node: n },
+          { actorUuid, target: n.rel_path, lamportTs: n.lamport_ts }
+        )
+      );
     }
     this.emit('vault:changed', { relPath: restoreRootRel });
     this.emit('trash:changed');
@@ -4091,8 +5142,18 @@ class MeshNetwork extends EventEmitter {
     }
 
     const trashEntryDir = safeResolvePath(this.vaultPaths.trashDir, trashId);
-    fs.rmSync(trashEntryDir, { recursive: true, force: true });
+    removeDiskPathSafe(trashEntryDir);
     this.db.deleteTrashItem(trashId);
+    const purgeLamport = this.db.nextLamportTs();
+    if (typeof this.db.upsertVaultTombstone === 'function' && item.original_rel_path) {
+      this.db.upsertVaultTombstone({
+        rel_path: item.original_rel_path,
+        lamport_ts: purgeLamport,
+        deleted_at: Date.now(),
+        actor_uuid: actorUuid,
+        reason: 'purge',
+      });
+    }
 
     const actor = actorUuid === this.myUuid ? this.db.getIdentity() : this.db.getPeer(actorUuid);
     this.db.addAuditLog({
@@ -4103,7 +5164,11 @@ class MeshNetwork extends EventEmitter {
       targetId: trashId,
     });
 
-    this.broadcast({ type: 'TRASH_PURGE', trashId });
+    const purgeMsg = this._attachVaultAuth(
+      { type: 'TRASH_PURGE', trashId, lamportTs: purgeLamport },
+      { actorUuid, target: trashId, lamportTs: purgeLamport }
+    );
+    this.broadcast(purgeMsg);
     this.emit('trash:changed');
     return { ok: true, trashId };
   }

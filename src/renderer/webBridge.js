@@ -340,7 +340,7 @@ function xhrStreamUpload(url, file, headers = {}, onProgress = null) {
         data = null;
       }
       if (xhr.status === 401) {
-        clearSession(true);
+        clearSession({ sessionExpired: true, resetUrl: true });
         reject(new Error('Unauthorized'));
         return;
       }
@@ -454,16 +454,53 @@ async function uploadFilesToVault(fileList, targetParentPath = '', conflictStrat
   });
 
   try {
+    const mappedTopNames = new Map();
+    const effectiveStrategy = conflictStrategy === 'prompt' ? 'keep_both' : conflictStrategy;
+
+    const resolveTopMappedName = async (rawRootName) => {
+      const rootName = String(rawRootName || '').trim();
+      if (!rootName) return rootName;
+      if (mappedTopNames.has(rootName)) {
+        return mappedTopNames.get(rootName);
+      }
+      if (conflictStrategy === 'keep_both') {
+        const checkRoot = await apiRequest('/api/vault/check-conflicts', {
+          method: 'POST',
+          body: { targetParentPath: targetParentPath || '', names: [rootName] },
+          allowStructuredErrors: true
+        });
+        if (checkRoot?.conflict) {
+          let idx = 2;
+          let cand = `${rootName} (${idx})`;
+          while (true) {
+            const chk = await apiRequest('/api/vault/check-conflicts', {
+              method: 'POST',
+              body: { targetParentPath: targetParentPath || '', names: [cand] },
+              allowStructuredErrors: true
+            });
+            if (!chk?.conflict) break;
+            idx += 1;
+            cand = `${rootName} (${idx})`;
+          }
+          mappedTopNames.set(rootName, cand);
+          return cand;
+        }
+      }
+      mappedTopNames.set(rootName, rootName);
+      return rootName;
+    };
+
     for (const dirRel of dirsList) {
+      const cleanDirRel = String(dirRel).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const dirParts = cleanDirRel.split('/').filter(Boolean);
+      if (dirParts.length === 0) continue;
+      dirParts[0] = await resolveTopMappedName(dirParts[0]);
       await apiRequest('/api/vault/ensure-folder', {
         method: 'POST',
-        body: { targetParentPath: targetParentPath || '', folderRelPath: dirRel },
+        body: { targetParentPath: targetParentPath || '', folderRelPath: dirParts.join('/') },
         allowStructuredErrors: true
       });
     }
-
-    const mappedTopNames = new Map();
-    const effectiveStrategy = conflictStrategy === 'prompt' ? 'keep_both' : conflictStrategy;
 
     for (const entry of entries) {
       let effectiveRelDir = entry.relDir;
@@ -471,32 +508,7 @@ async function uploadFilesToVault(fileList, targetParentPath = '', conflictStrat
 
       if (effectiveRelDir && conflictStrategy === 'keep_both') {
         const parts = effectiveRelDir.split('/');
-        const rootName = parts[0];
-        if (!mappedTopNames.has(rootName)) {
-          const checkRoot = await apiRequest('/api/vault/check-conflicts', {
-            method: 'POST',
-            body: { targetParentPath: targetParentPath || '', names: [rootName] },
-            allowStructuredErrors: true
-          });
-          if (checkRoot?.conflict) {
-            let idx = 2;
-            let cand = `${rootName} (${idx})`;
-            while (true) {
-              const chk = await apiRequest('/api/vault/check-conflicts', {
-                method: 'POST',
-                body: { targetParentPath: targetParentPath || '', names: [cand] },
-                allowStructuredErrors: true
-              });
-              if (!chk?.conflict) break;
-              idx += 1;
-              cand = `${rootName} (${idx})`;
-            }
-            mappedTopNames.set(rootName, cand);
-          } else {
-            mappedTopNames.set(rootName, rootName);
-          }
-        }
-        parts[0] = mappedTopNames.get(rootName);
+        parts[0] = await resolveTopMappedName(parts[0]);
         effectiveRelDir = parts.join('/');
         fileStrategy = 'overwrite';
       } else if (effectiveRelDir && conflictStrategy === 'overwrite') {
@@ -737,14 +749,6 @@ function buildWebApi() {
     },
 
     getInstallerDownloadUrl: () => '/api/installer/download',
-
-    switchToMobileUi: () => {
-      if (typeof window === 'undefined') return;
-      const target = bridgeState.token
-        ? `/?ui=mobile&mode=${encodeURIComponent(bridgeState.mode)}&token=${encodeURIComponent(bridgeState.token)}`
-        : '/?ui=mobile&mode=portal';
-      window.location.href = target;
-    },
 
     // Identity, Settings, Audit & Peers
     getBootstrap: async () => {

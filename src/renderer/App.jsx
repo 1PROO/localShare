@@ -304,12 +304,6 @@ export default function App() {
       })
     );
 
-    unsubs.push(
-      api.onEvent('vault:changed', () => {
-        refreshBootstrap();
-      })
-    );
-
     const handleRemoteUpdated = (payload, toastType) => {
       const fileName =
         payload?.fileName ||
@@ -331,7 +325,6 @@ export default function App() {
           );
         }
       }
-      refreshBootstrap();
     };
 
     unsubs.push(

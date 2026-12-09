@@ -9,7 +9,6 @@ const EventEmitter = require('events');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
-const archiver = require('archiver');
 
 const {
   hashPin,
@@ -26,7 +25,9 @@ const {
   sanitizeFileName,
   normalizeRelPath,
   safeJoin,
-  sanitizeNodeForPublic
+  toWinLongPath,
+  sanitizeNodeForPublic,
+  createUtf8ZipArchive
 } = require('./sandboxManager');
 
 const { findCachedInstaller } = require('./networkHealth');
@@ -248,6 +249,7 @@ class MobileServer extends EventEmitter {
     this.wss = null;
     this.wsClients = new Set();
     this._meshListeners = [];
+    this._wsKeepaliveTimer = null;
     this._stopping = false;
   }
 
@@ -407,7 +409,6 @@ class MobileServer extends EventEmitter {
 
   _buildApp() {
     const app = express();
-    const mobileRoot = path.join(__dirname, 'src', 'mobile');
     const distDir = path.join(__dirname, 'dist-renderer');
     const distIndexPath = path.join(distDir, 'index.html');
 
@@ -446,27 +447,26 @@ class MobileServer extends EventEmitter {
       express.static(distDir)
     );
 
-    // Static Mobile & Web Portal PWA Shell
-    app.get('/', (req, res) => {
-      const ui = String(req.query.ui || '').toLowerCase();
-      const ua = String(req.headers['user-agent'] || '');
-      const isMobileUa = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua);
-      if ((ui === 'desktop' || (ui !== 'mobile' && !isMobileUa)) && fs.existsSync(distIndexPath)) {
-        const idx = req.url.indexOf('?');
-        const qs = idx !== -1 ? req.url.slice(idx) : '';
-        return res.redirect(302, '/desktop/' + qs);
+    // Unified Desktop Web Edition Routing (always redirect / and /index.html -> /desktop/)
+    const redirectToDesktop = (req, res) => {
+      if (!fs.existsSync(distIndexPath)) {
+        return res.status(503).send('Desktop web bundle not built. Run npm run build.');
       }
-      res.sendFile(path.join(mobileRoot, 'index.html'));
-    });
-    app.get('/index.html', (_req, res) => {
-      res.sendFile(path.join(mobileRoot, 'index.html'));
-    });
-    app.get('/styles.css', (_req, res) => {
-      res.sendFile(path.join(mobileRoot, 'styles.css'));
-    });
-    app.get('/app.js', (_req, res) => {
-      res.sendFile(path.join(mobileRoot, 'app.js'));
-    });
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(req.query || {})) {
+        if (String(k).toLowerCase() === 'ui') continue;
+        if (Array.isArray(v)) {
+          for (const item of v) params.append(k, String(item));
+        } else if (v !== undefined) {
+          params.set(k, String(v));
+        }
+      }
+      const qs = params.toString();
+      return res.redirect(302, '/desktop/' + (qs ? `?${qs}` : ''));
+    };
+
+    app.get('/', redirectToDesktop);
+    app.get('/index.html', redirectToDesktop);
     app.get('/icon.svg', (_req, res) => {
       res.sendFile(path.join(__dirname, 'assets', 'icon.svg'));
     });
@@ -474,7 +474,7 @@ class MobileServer extends EventEmitter {
       res.json({
         name: 'TwinSync Pro',
         short_name: 'TwinSync',
-        start_url: '/',
+        start_url: '/desktop/',
         display: 'standalone',
         background_color: '#0f172a',
         theme_color: '#4f46e5',
@@ -1602,7 +1602,7 @@ class MobileServer extends EventEmitter {
       }
     });
 
-    app.get('/api/vault/download', (req, res) => {
+    app.get('/api/vault/download', async (req, res) => {
       try {
         const actorUuid = req.session.uuid;
         const relPath = normalizeRelPath(req.query.path || '');
@@ -1621,29 +1621,39 @@ class MobileServer extends EventEmitter {
             blockingAncestor: acl.blockingAncestor
           });
         }
+        const node = this.db.getVaultNode(relPath);
         const diskPath = safeJoin(this.vaultPaths.filesDir, relPath);
-        if (!fs.existsSync(diskPath)) {
+        const diskLp = toWinLongPath(diskPath);
+        if (node && !node.is_dir && !fs.existsSync(diskLp)) {
+          if (typeof this.meshNetwork?.ensureVaultFileAvailable === 'function') {
+            await this.meshNetwork.ensureVaultFileAvailable(relPath);
+          }
+        } else if (node && node.is_dir && typeof this.sandboxManager?._ensureVaultSubtreeLocal === 'function') {
+          fs.mkdirSync(diskLp, { recursive: true });
+          await this.sandboxManager._ensureVaultSubtreeLocal(relPath, actorUuid, req.session.unlockedSet);
+        }
+        if (!fs.existsSync(diskLp)) {
           return res.status(404).json({ ok: false, error: 'Item not found' });
         }
-        const stat = fs.statSync(diskPath);
+        const stat = fs.statSync(diskLp);
         const baseName = path.basename(relPath);
         if (!stat.isDirectory()) {
           res.setHeader('Content-Type', guessMime(baseName));
           res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(baseName)}`);
-          fs.createReadStream(diskPath).pipe(res);
+          fs.createReadStream(diskLp).pipe(res);
           return;
         }
 
         res.setHeader('Content-Type', 'application/zip');
         res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(baseName + '.zip')}`);
-        const archive = archiver('zip', { zlib: { level: 1 } });
+        const archive = createUtf8ZipArchive({ zlib: { level: 1 } });
         archive.on('error', () => {
           if (!res.headersSent) res.status(500).end();
         });
         archive.pipe(res);
 
         const walk = (dir, prefix) => {
-          const entries = fs.readdirSync(dir, { withFileTypes: true });
+          const entries = fs.readdirSync(toWinLongPath(dir), { withFileTypes: true });
           for (const ent of entries) {
             const subRel = prefix ? `${prefix}/${ent.name}` : ent.name;
             const fullRel = `${relPath}/${subRel}`;
@@ -1655,17 +1665,19 @@ class MobileServer extends EventEmitter {
             if (!childAcl.canRead) continue;
             const fullDisk = path.join(dir, ent.name);
             if (ent.isDirectory()) {
-              archive.append('', { name: subRel + '/' });
+              archive.append('', { name: (subRel + '/').normalize('NFC') });
               walk(fullDisk, subRel);
             } else if (ent.isFile()) {
-              archive.file(fullDisk, { name: subRel });
+              archive.file(toWinLongPath(fullDisk), { name: subRel.normalize('NFC') });
             }
           }
         };
         walk(diskPath, '');
         archive.finalize();
       } catch (err) {
-        res.status(400).json({ ok: false, error: err.message });
+        if (!res.headersSent) {
+          res.status(400).json({ ok: false, error: err.message });
+        }
       }
     });
 
@@ -1843,7 +1855,7 @@ class MobileServer extends EventEmitter {
         for (const seg of segments) {
           const safeSeg = sanitizeFileName(seg);
           cur = cur ? `${cur}/${safeSeg}` : safeSeg;
-          await this.sandboxManager._upsertAndBroadcastFolder(cur, actorUuid);
+          await this.sandboxManager._upsertAndBroadcastFolder(cur, actorUuid, req.session.unlockedSet);
         }
         res.json({ ok: true, relPath: cur });
       } catch (err) {
@@ -1896,7 +1908,7 @@ class MobileServer extends EventEmitter {
           for (const seg of subSegments) {
             const safeSeg = sanitizeFileName(seg);
             targetParentPath = targetParentPath ? `${targetParentPath}/${safeSeg}` : safeSeg;
-            await this.sandboxManager._upsertAndBroadcastFolder(targetParentPath, actorUuid);
+            await this.sandboxManager._upsertAndBroadcastFolder(targetParentPath, actorUuid, req.session.unlockedSet);
           }
         }
 
@@ -2245,6 +2257,13 @@ class MobileServer extends EventEmitter {
           ws._token = session.token;
           ws._mode = session.mode;
           ws._actorUuid = session.uuid;
+          ws._missedPongs = 0;
+          ws.on('pong', () => {
+            ws._missedPongs = 0;
+          });
+          ws.on('message', () => {
+            ws._missedPongs = 0;
+          });
           this.wsClients.add(ws);
 
           if (session.mode === 'portal') {
@@ -2300,6 +2319,24 @@ class MobileServer extends EventEmitter {
 
     this._attachMeshListeners();
 
+    this._wsKeepaliveTimer = setInterval(() => {
+      if (this._stopping) return;
+      for (const ws of Array.from(this.wsClients)) {
+        if (!ws || ws.readyState !== 1) continue;
+        ws._missedPongs = (ws._missedPongs || 0) + 1;
+        if (ws._missedPongs >= 3) {
+          try {
+            ws.terminate();
+          } catch (_) {}
+          continue;
+        }
+        try {
+          ws.ping();
+        } catch (_) {}
+      }
+    }, 20000);
+    if (this._wsKeepaliveTimer.unref) this._wsKeepaliveTimer.unref();
+
     await new Promise((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(this.port, '0.0.0.0', () => {
@@ -2315,6 +2352,11 @@ class MobileServer extends EventEmitter {
   async stop() {
     this._stopping = true;
     this._detachMeshListeners();
+
+    if (this._wsKeepaliveTimer) {
+      clearInterval(this._wsKeepaliveTimer);
+      this._wsKeepaliveTimer = null;
+    }
 
     for (const timer of this._disconnectTimers.values()) {
       clearTimeout(timer);
